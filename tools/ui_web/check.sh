@@ -31,6 +31,15 @@ done <<'SCRIPTS'
 ok
 ok 5 ok down down down
 allmodes netdefs net:bm linkkey 3 1
+style:wavex expect:screen=home
+style:wavex ok expect:screen=hub expect:shows=Contacts
+style:wavex quick expect:screen=quick
+style:wavex theme:light ok expect:screen=hub
+style:wavex reboot wait:300 ok expect:shows=Contacts
+style:bubble
+style:classic
+style:wavex pttdown
+style:wavex rx:3120123,3100,g
 allmodes dlmode:dstar net:ds linkkey
 allmodes dlmode:ysf wxnode:on linkkey wait:3000
 allmodes dlmode:m17 quick down ok

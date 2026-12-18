@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: WaveX UI preview
+on:
+  push:
+    branches: [feature/wavex-ui-integration]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install native and WebAssembly build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential zlib1g-dev clang lld wasi-libc python3-pil nlohmann-json3-dev
+      - name: Prepare patched firmware UI and build the native simulator
+        run: python3 tools/build_current.py --ui-sim-only --jobs 4
+      - name: Compare WebAssembly and native screen pixels
+        run: sh tools/ui_web/check.sh
+      - name: Package standalone browser page
+        run: cp tools/ui_web/out/index.html ui-simulator.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wavex-ui-simulator
+          path: ui-simulator.html
+          if-no-files-found: error

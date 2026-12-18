@@ -1,0 +1,44 @@
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -995,6 +995,8 @@
+ 	$(CC) $(UIFLAGS) $(UI_LANG_FLAG) -DCONFIG_P25=1 -DCONFIG_NXDN=1 -DCONFIG_DSTAR=1 -o $@ uiSim.c $(UIAPP) $(CORE)/dstar/dstar_codeplug.c $(CJK) -lz -lm
+ 
+ # uiSim with every mode's screens, to try the UI by hand: uiSimAll --live (tools/ui_live.py is its window)
++uiSimAll: UIFLAGS += -DCONFIG_UI_KAWAII=1 -DCONFIG_UI_BUBBLES=1 -DCONFIG_FONT_AA=1 -DCONFIG_FONT_BIG=1 -DCONFIG_SPLASH_IMAGE=1 -DCONFIG_MDC1200=1
++uiSimAll: $(CORE)/ui/custom_ui.inc
+ uiSimAll: uiSim.c $(UIDEPS) $(CJK) $(CORE)/dstar/dstar_codeplug.c $(CORE)/dstar/dstar_codeplug.h $(CORE)/aprs/aprs_fmt.c
+ 	$(CC) $(UIFLAGS) -DCONFIG_RSSI_GRAPH=1 -DCONFIG_P25=1 -DCONFIG_P25_TRUNK=1 -DCONFIG_NXDN=1 -DCONFIG_YSF=1 -DCONFIG_YSF_WIRESX=1 -DCONFIG_DSTAR=1 -DCONFIG_M17=1 $(UI_LANG_FLAG) -o $@ uiSim.c $(UIAPP) $(CJK) $(CORE)/dstar/dstar_codeplug.c -lz -lm
+ 
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -85,6 +85,7 @@
+ //   contacts:<n>        the same up to contact n (a list just past 128 at 220)
+ //   channels:full       every channel number past the 40 holds one ("Far 41" ...), but every third: a list past 128
+ //   color:<name>        the highlight color (sim_color_find); strip:on|off  the filled status bar (Settings > Display)
++//   style:wavex|bubble|classic|centered|radiofoundry   select a visual style (color builds)
+ //   theme:<name>        the color theme (sim_theme_find: dark, light, high_contrast)
+ //   splash              draw the boot screen (put it last: nothing redraws over it)
+ //   splash:loader       the same splash as the stub entry draws it, while the flashing tools have the radio
+@@ -5726,6 +5727,22 @@
+ 		advance(1100);
+ 		return true;
+ 	}
++#if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
++	if (strcmp(t, "style") == 0 && arg != NULL) {
++		int v = strcmp(arg, "wavex") == 0 ? UI_STYLE_WAVEX :
++			strcmp(arg, "bubble") == 0 ? UI_STYLE_BUBBLE_PINK :
++			strcmp(arg, "classic") == 0 ? UI_STYLE_FACTORY :
++			strcmp(arg, "centered") == 0 ? UI_STYLE_FACTORY_CENTERED :
++			strcmp(arg, "radiofoundry") == 0 ? UI_STYLE_RADIOFOUNDRY : -1;
++		if (v < 0 || !ui_svc_setting_set(UI_SET_CLASSIC_STYLE, v)) {
++			snprintf(err, len, "style: no %s", arg);
++			return false;
++		}
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, v);
++		advance(200);
++		return true;
++	}
++#endif
+ 	if ((strcmp(t, "color") == 0 || strcmp(t, "strip") == 0 || strcmp(t, "theme") == 0) && arg != NULL) {
+ 		bool color = t[0] == 'c', theme = t[0] == 't';
+ 		int v = color ? sim_color_find(arg) : theme ? sim_theme_find(arg) :

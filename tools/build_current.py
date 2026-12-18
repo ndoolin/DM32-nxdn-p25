@@ -653,6 +653,7 @@ def main():
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
+	ap.add_argument('--ui-sim-only', action='store_true', help='prepare the patched tree and build the native UI simulator without a radio toolchain')
 	args = ap.parse_args()
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
@@ -809,6 +810,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'display-settings-persistence.patch', cwd=tree)
 	# Optional WaveX visual style; app launcher and existing radio screen adapters.
 	run('git', 'apply', '--binary', PATCH_DIR / 'wavex-ui.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'wavex-web-simulator.patch', cwd=tree)
+	if args.ui_sim_only:
+		run('make', '-j%d' % args.jobs, '-C', tree / 'tests/host', 'uiSimAll')
+		return
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)

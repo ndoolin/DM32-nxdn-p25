@@ -7,8 +7,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DM-32UV UI simulator</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
 /* Layout: the radio (screen over keypad) on the left, the bench controls (channel, events, script) on the right;
    one column on a phone, the radio first */
@@ -88,6 +86,14 @@ kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px;
 	</section>
 	<section class="bench" aria-label="Bench controls">
 		<div>
+			<h2>Visual style</h2>
+			<div class="grid2" id="styles"></div>
+		</div>
+		<div>
+			<h2>Color theme</h2>
+			<div class="grid2" id="themes"></div>
+		</div>
+		<div>
 			<h2>Channel (starts over)</h2>
 			<div class="grid2" id="setups"></div>
 		</div>
@@ -117,7 +123,16 @@ kbd { font: 12px var(--mono); border: 1px solid var(--line); border-radius: 4px;
 <script>
 const WASM = "WASM_BASE64";
 const GEOM = "240x320i10x5";	// the DM-32UV's screen behind its bezel
+const STYLES = [
+	["WaveX", "wavex"], ["Bubble Pink", "bubble"], ["Factory Classic", "classic"],
+	["Factory Centered", "centered"], ["RadioFoundry", "radiofoundry"],
+];
+const THEMES = [
+	["Dark", "dark"], ["Light", "light"], ["High contrast", "high_contrast"],
+	["Night shift", "night"], ["Black and orange", "black_orange"], ["Night shift green", "night_green"],
+];
 const SETUPS = [
+	["FM", "dlmode:fm"],
 	["DMR: BrandMeister", "net:bm"], ["DMR: hotspot, dialed", "net:sx"], ["DMR: FreeDMR dial", "net:fd"],
 	["DMR: no network", ""], ["P25 reflectors", "dlmode:p25 net:air"], ["NXDN reflectors", "dlmode:nxdn net:air"],
 	["D-STAR + directory", "dlmode:dstar net:ds dsgw:on"], ["D-STAR, no directory", "dlmode:dstar"],
@@ -127,7 +142,11 @@ const SETUPS = [
 	["Caller details (an M17 caller)", "dlmode:m17 csrx:N0CALL,ALL,t csrx:N0CALL,ALL,12300,45 csmove:45,270,1250 csrxend dlmode:fm ok 6 up up ok"],
 ];
 const EVENTS = [
-	["DMR call in", "call:3120123,3100,g"], ["D-STAR gateway silent", "dsgw:off"], ["Wires-X node silent", "wxnode:off"],
+	["DMR receive (start)", "rx:3120123,3100,g"], ["DMR receive (end)", "rxend"],
+	["FM receive (start)", "fmrx"], ["FM receive (end)", "fmrxend"],
+	["P25 receive (start)", "p25rx:3120123,3100,g"], ["P25 receive (end)", "p25rxend"],
+	["Transmit (hold)", "pttdown"], ["Transmit (release)", "pttup"],
+	["TX timeout", "timeout"], ["Reboot (keep settings)", "reboot wait:300"], ["D-STAR gateway silent", "dsgw:off"], ["Wires-X node silent", "wxnode:off"],
 	["Commands refused", "net:refuse"], ["Commands accepted", "net:ok"],
 	["GPS: lose the fix", "gps:none"], ["GPS: move to Worcester", "gps:42.2626,-71.8023"],
 ];
@@ -141,6 +160,7 @@ const NO_LONG = ["ptt", "enc-", "enc+"];
 const $ = (id) => document.getElementById(id);
 const status = $("status"), canvas = $("screen"), ctx = canvas.getContext("2d");
 let x, mem, paused = false;
+let visualStyle = "wavex", visualTheme = "dark";
 
 function say(text, bad) {
 	status.textContent = text;
@@ -213,7 +233,7 @@ function run(script, note) {
 function reset(script, note) {
 	put(GEOM);
 	x.web_reset();
-	run(("allmodes netdefs " + script).trim(), note);
+	run(("allmodes netdefs style:" + visualStyle + " theme:" + visualTheme + " " + script).trim(), note);
 }
 
 function key(name, long) {
@@ -251,6 +271,14 @@ function build() {
 				b.addEventListener(ev, () => clearTimeout(held));
 		}
 	}
+	for (const [text, style] of STYLES)
+		button($("styles"), text, () => {
+			if (run("style:" + style, text)) visualStyle = style;
+		});
+	for (const [text, theme] of THEMES)
+		button($("themes"), text, () => {
+			if (run("theme:" + theme, text)) visualTheme = theme;
+		});
 	for (const [text, script] of SETUPS)
 		button($("setups"), text, () => reset(script, text));
 	for (const [text, script] of EVENTS)
@@ -296,7 +324,7 @@ async function start() {
 		mem = x.memory;
 		x._initialize();
 		build();
-		reset(SETUPS[0][1], SETUPS[0][0]);
+		reset("", "WaveX — DMR home");
 	} catch (e) {
 		say("The simulator did not start: " + e.message, true);
 	}
