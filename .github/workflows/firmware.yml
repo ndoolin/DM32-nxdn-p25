@@ -14,7 +14,7 @@ name: Firmware
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/wavex-ui-integration]
     paths-ignore: [".github/workflows/dm32-languages.yml"]
   pull_request:
     branches: [main]
@@ -109,6 +109,13 @@ jobs:
           # The network loader against the simulated radio, and the P25 capture analyzer against its own test signal
           (cd "$T" && python3 netWriteTest.py)
           make -C tools/p25_sniff check
+
+      - name: Check WaveX launcher and persisted visual styles
+        run: |
+          set -eu
+          T=build/current/tests/host
+          make -C "$T" -j4 uiFlowTestBubble uiFlowTestBubbleCompact radioCoreTestVisualStyle
+          (cd "$T" && ./uiFlowTestBubble --wavex && ./uiFlowTestBubbleCompact --wavex && ./radioCoreTestVisualStyle)
 
       - name: Check Factory Classic color layout
         run: make -C build/current/tests/host check-classic-ui

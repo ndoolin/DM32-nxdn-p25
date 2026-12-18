@@ -1,0 +1,256 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index 2b9f51f..59b1a0d 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -40,7 +40,7 @@
+ 
+ static bool custom_ui_enabled(void)
+ {
+-	return (ui_style == UI_STYLE_BUBBLE_PINK || (ui_style >= UI_STYLE_BUBBLE_TAN && ui_style <= UI_STYLE_BUBBLE_LIGHT_PINK)) && ui_style_available() &&
++	return (ui_style == UI_STYLE_WAVEX || ui_style == UI_STYLE_BUBBLE_PINK || (ui_style >= UI_STYLE_BUBBLE_TAN && ui_style <= UI_STYLE_BUBBLE_LIGHT_PINK)) && ui_style_available() &&
+ 	       (ui_theme == UI_THEME_DARK || ui_theme == UI_THEME_LIGHT);
+ }
+ 
+@@ -62,6 +62,21 @@ static void cu_pal(void)
+ 	cu_p.rxink = CU_ONCOL;
+ 	cu_p.sel_line = 0;	// 0: no border round the selected bubble
+ 	switch (ui_style) {
++	case UI_STYLE_WAVEX:
++		// WaveX-inspired neutral panels, blue controls and green RX.
++		cu_p.paper = ui_theme == UI_THEME_LIGHT ? RGB565(242, 242, 247) : 0;
++		cu_p.box = ui_theme == UI_THEME_LIGHT ? CU_WHITE : RGB565(28, 28, 30);
++		cu_p.tan = cu_p.heard = ui_theme == UI_THEME_LIGHT ? RGB565(20, 20, 24) : CU_WHITE;
++		cu_p.dim = ui_theme == UI_THEME_LIGHT ? RGB565(100, 100, 106) : RGB565(142, 142, 147);
++		cu_p.line = ui_theme == UI_THEME_LIGHT ? RGB565(205, 205, 212) : RGB565(58, 58, 60);
++		cu_p.sel = RGB565(10, 112, 220);
++		cu_p.ink = CU_WHITE;
++		cu_p.tag = CU_BG;
++		cu_p.tag_line = cu_p.tag_ink = cu_p.tan;
++		cu_p.rx = ui_theme == UI_THEME_LIGHT ? RGB565(0, 105, 56) : RGB565(48, 209, 88);
++		cu_p.rxink = ui_theme == UI_THEME_LIGHT ? CU_WHITE : CU_ONCOL;
++		cu_p.warn = ui_theme == UI_THEME_LIGHT ? RGB565(128, 60, 0) : RGB565(255, 159, 10);
++		break;
+ 	case UI_STYLE_BUBBLE_TAN:	// the two swapped; the black screen keeps tan text
+ 		cu_p.box = cu_p.heard = RGB565(201, 191, 159);
+ 		cu_p.tan = cu_p.sel = cu_p.tag_line = cu_p.tag_ink = RGB565(58, 58, 57);
+@@ -621,6 +636,68 @@ static void cu_compact_palette(void)
+ }
+ #endif
+ 
++// ---- WaveX launcher -------------------------------------------------------------------------------------------
++// Three columns of app tiles, with the existing Hub actions and digit shortcuts.
++// Only the Hub is rendered as apps: editors, settings and tools keep their full rows.
++// No radio state, codeplug data, or key mappings are owned by the renderer.
++static __attribute__((noinline)) bool wavex_launcher(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
++{
++	if (!l->grid || l->count == 0 || l->count > 9 || l->body || l->header ||
++	    gfx_width() < 200 || gfx_height() < 300)
++		return false;
++	ui_item_t *it = &cu_buf.item;
++	memset(it, 0, sizeof *it);
++	l->item(0, it);
++	if (!(it->flags & UI_ITEM_FACTORY_HUB))
++		return false;
++	// Fixed colors by existing Hub action number; glyphs are original 8x8 silhouettes.
++	static const color_t colors[] = {
++		RGB565(0, 123, 80), RGB565(0, 105, 210), RGB565(107, 60, 180),
++		RGB565(169, 86, 0), RGB565(0, 113, 125), RGB565(0, 115, 70),
++		RGB565(157, 48, 45), RGB565(85, 85, 92)
++	};
++	static const uint8_t icons[][8] = {
++		{0x00,0x66,0x66,0x66,0x3c,0x18,0x00,0x00}, // caller
++		{0x18,0x3c,0x3c,0x18,0x00,0x3c,0x7e,0x7e}, // contacts
++		{0x00,0x7e,0x66,0x5a,0x66,0x7e,0x00,0x00}, // messages
++		{0x3c,0x42,0x5a,0x52,0x42,0x42,0x3c,0x00}, // recent
++		{0x00,0x70,0x7e,0x42,0x42,0x42,0x7e,0x00}, // zones
++		{0x18,0x18,0x7e,0x42,0x5a,0x42,0x7e,0x00}, // channels
++		{0x42,0x24,0x18,0x18,0x24,0x42,0x00,0x00}, // tools
++		{0x18,0x5a,0x3c,0x66,0x66,0x3c,0x5a,0x18}  // settings
++	};
++	cu_pal();
++	int w = gfx_width(), h = gfx_height();
++	int pitch = (h - CU_BODY_Y - CU_BAR_H - 8) / 3;
++	int cw = w / 3;
++	gfx_clear(CU_BG);
++	cu_strip(v, s, v->state, NULL);
++	if (l->top)
++		*l->top = 0;
++	for (uint16_t i = 0; i < l->count; i++) {
++		memset(it, 0, sizeof *it);
++		l->item(i, it);
++		unsigned id = it->num >= '0' && it->num <= '7' ? (unsigned)(it->num - '0') : 0;
++		int cx = (i % 3) * cw + cw / 2, y = CU_BODY_Y + (i / 3) * pitch;
++		bool selected = i == l->focus;
++		cu_bubble_outline(cx - 23, y + 2, 46, 43, 12, 2,
++			selected ? CU_TAN : CU_BG, colors[id]);
++		for (int r = 0; r < 8; r++)
++			for (int c = 0; c < 8; c++)
++				if (icons[id][r] & (0x80u >> c))
++					gfx_fill(cx - 12 + 3 * c, y + 11 + 3 * r, 3, 3, CU_WHITE);
++		char digit[2] = { it->num, 0 };
++		cu_text(ui_layout.tiny, cx + 15, y + 30, digit, CU_WHITE, CU_CENTER, 10);
++		cu_text(ui_layout.tiny, cx, y + 51, it->label, selected ? CU_TAN : CU_DIM, CU_CENTER, cw - 4);
++		if (it->value[0])
++			cu_text(ui_layout.tiny, cx, y + 68, it->value,
++				(it->flags & UI_ITEM_WARN) ? CU_WARN : CU_DIM, CU_CENTER, cw - 4);
++	}
++	cu_bottom(s, l->hint, true);
++	ui_draw_banner(s);
++	return true;
++}
++
+ // ---- Home -----------------------------------------------------------------------------------------------------
+ 
+ // Keep the denial reason and remedy from the stock renderer; only the presentation changes.
+@@ -879,7 +956,7 @@ static __attribute__((noinline)) void cu_channel_details(const radio_view_t *v,
+ 	L->activity_h = L->hint_y - L->activity_y;
+ 
+ 	bool light = ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY ||
+-		ui_style == UI_STYLE_BUBBLE_LIGHT_PINK;
++		ui_style == UI_STYLE_BUBBLE_LIGHT_PINK || (ui_style == UI_STYLE_WAVEX && ui_theme == UI_THEME_LIGHT);
+ 	ui_col.bg = CU_BOX;
+ 	ui_col.fg = ui_col.chnum = CU_TAN;
+ 	ui_col.dim = light || ui_style == UI_STYLE_BUBBLE_GREEN ? CU_TAN : CU_DIM;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index 3083af4..f94a14d 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -9503,6 +9503,9 @@ static const int16_t v_style[] = { UI_STYLE_DEFAULT, UI_STYLE_RADIOFOUNDRY, UI_S
+ 	UI_STYLE_BUBBLE_LIGHT_PINK,
+ #endif
+ 	UI_STYLE_FACTORY_CENTERED,
++#if CONFIG_UI_BUBBLES
++	UI_STYLE_WAVEX,
++#endif
+ };
+ static const tr_id_t n_style[] = {
+ #if CONFIG_UI_BUBBLES
+@@ -9521,6 +9524,9 @@ static const tr_id_t n_style[] = {
+ 	TRN(SET_VALUE_STYLE_BUBBLE_LIGHT_PINK, "Light Pink"),
+ #endif
+ 	TRX(SET_VALUE_STYLE_FACTORY_CENTERED, "Factory Centered"),
++#if CONFIG_UI_BUBBLES
++	TRX(SET_VALUE_STYLE_WAVEX, "WaveX"),
++#endif
+ };
+ _Static_assert(sizeof v_style / sizeof v_style[0] == sizeof n_style / sizeof n_style[0], "visual style labels");
+ #endif
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index a7a415d..8d3e9fc 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -138,6 +138,7 @@ static void cu_pal(void);
+ static int cu_tx_card(const radio_view_t *v, const ui_state_t *s);
+ static void cu_bottom(const ui_state_t *s, const char *hint, bool always);
+ static bool cu_home(const radio_view_t *v, const ui_state_t *s);
++static bool wavex_launcher(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l);
+ static void cu_channel_details(const radio_view_t *v, const ui_state_t *s);
+ static bool cu_detail_rows;
+ static bool cu_quick(const radio_view_t *v, const ui_state_t *s);
+@@ -6312,6 +6313,10 @@ static __attribute__((noinline)) int factory_hub_icon(int x, int y, int row_h, c
+ 
+ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
++	if (ui_style == UI_STYLE_WAVEX && custom_ui_enabled() && wavex_launcher(v, s, l))
++		return;
++#endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_BUBBLE_FONT
+ 	if (custom_ui_enabled() && cu_list(v, s, l))
+ 		return;
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index 5eb0bdf..ed92fca 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -664,6 +664,9 @@ enum {
+ 	UI_STYLE_BUBBLE_LIGHT_PINK,
+ #endif
+ 	UI_STYLE_FACTORY_CENTERED,
++#if CONFIG_UI_BUBBLES
++	UI_STYLE_WAVEX,
++#endif
+ 	UI_STYLE_COUNT };
+ #define UI_STYLE_DEFAULT 0
+ 
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index b94a13f..31072cf 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -406,8 +406,9 @@ RCORE   := radioCoreTest.c $(CORE)/radio/radio_sm.c $(CORE)/codeplug/codeplug_ke
+            $(CORE)/radio/pa_sweep.c $(CORE)/radio/pa_keyrun.c \
+            $(POSLIB) $(CORE)/ui/ui_svc_position.c $(CORE)/ui/i18n.c
+ 
+-radioCoreTest: CFLAGS += -DCODEPLUG_DM32_ZONE_SCAN=1
+-radioCoreTest: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
++radioCoreTest radioCoreTestVisualStyle: CFLAGS += -DCODEPLUG_DM32_ZONE_SCAN=1
++radioCoreTestVisualStyle: CFLAGS += -DCONFIG_UI_KAWAII=1 -DCONFIG_UI_BUBBLES=1
++radioCoreTest radioCoreTestVisualStyle: $(RCORE) $(wildcard $(CORE)/radio/*.h) $(wildcard $(CORE)/dmr/call/*.h) $(CORE)/dmr/dmrDataService.h \
+                $(CORE)/ui/ui_svc.h
+ 	$(CC) $(CFLAGS) $(CORE_HAL) -I. -DDMR_RX_TRACE=0 -DCONFIG_DMR_IP_GATEWAY=0 -DCONFIG_SFR=1 -DCONFIG_APRS=0 -DCONFIG_DMR_NETWORKS=1 -DCONFIG_REPEATER_LIST=1 -o $@ $(RCORE) $(CORE)/codeplug/net_cfg.c $(CORE)/codeplug/net_dir.c -lm
+ 
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 9739a03..8923f59 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -3956,13 +3956,52 @@ static void hotspot_m17_style_checks(void)
+ #endif
+ 
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
++static void wavex_checks(void)
++{
++	static const char *const sizes[] = { "240x320", "240x320i10x5" };
++	char err[240], issues[1][160];
++	for (unsigned g = 0; g < sizeof sizes / sizeof sizes[0]; g++) {
++		sim_reset(sim_geom_find(sizes[g]), SIM_MAP_K);
++		if (!ui_svc_setting_set(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY_CENTERED)) {
++			printf("FAIL WaveX setting\n");
++			fails++;
++			continue;
++		}
++		ui_apply_setting(UI_SET_CLASSIC_STYLE, UI_STYLE_FACTORY_CENTERED);
++		if (!sim_run("ok 7 2 down down down down down down down down ok expect:shows=WaveX long:back "
++		             "reboot wait:300 expect:screen=home ok expect:screen=hub expect:shows=Contacts "
++		             "expect:shows=Settings", err, sizeof err) ||
++		    ui_svc_setting_get(UI_SET_CLASSIC_STYLE) != UI_STYLE_WAVEX || sim_layout_issues(issues, 1)) {
++			printf("FAIL WaveX launcher/reboot [%s]: %s %s\n", sizes[g], err,
++			       sim_layout_issues(issues, 1) ? issues[0] : "");
++			fails++;
++		}
++		// The selection ring starts at Contacts; Down then OK opens Messages.
++		if (!sim_run("down expect:focus=Messages ok expect:screen=messages back 7 expect:screen=settings "
++		             "long:back expect:screen=home ok 5 expect:screen=channels long:back "
++		             "ok 0 expect:screen=quick long:back expect:screen=home", err, sizeof err)) {
++			printf("FAIL WaveX launch actions [%s]: %s\n", sizes[g], err);
++			fails++;
++		}
++		// Light theme must still show the launcher; special night/contrast themes
++		// deliberately retain the destination's accessible classic palette.
++		ui_apply_setting(UI_SET_THEME, UI_THEME_LIGHT);
++		if (!sim_run("ok expect:screen=hub expect:shows=Contacts back expect:screen=home", err, sizeof err) ||
++		    sim_layout_issues(issues, 1)) {
++			printf("FAIL WaveX light theme [%s]: %s\n", sizes[g], err);
++			fails++;
++		}
++	}
++	printf("# WaveX launcher, shortcuts and persisted style checked at both DM32 geometries\n");
++}
++
+ static void bubble_checks(void)
+ {
+ 	static const char *const sizes[] = { "240x320", "240x320i10x5" };
+ 	static const unsigned styles[] = {
+ 		UI_STYLE_BUBBLE_PINK, UI_STYLE_BUBBLE_TAN, UI_STYLE_BUBBLE_OLIVE, UI_STYLE_BUBBLE_NAVY,
+ 		UI_STYLE_BUBBLE_DARK, UI_STYLE_BUBBLE_PURPLE, UI_STYLE_BUBBLE_BLUE, UI_STYLE_BUBBLE_GRAY,
+-		UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY, UI_STYLE_BUBBLE_LIGHT_PINK,
++		UI_STYLE_BUBBLE_GREEN, UI_STYLE_BUBBLE_SKY, UI_STYLE_BUBBLE_LIGHT_PINK, UI_STYLE_WAVEX,
+ 	};
+ 	static const struct { const char *name, *script; } steps[] = {
+ 		{ "home", "battery:100 wait:300 expect:screen=home" },
+@@ -4302,6 +4341,7 @@ int main(int argc, char **argv)
+ #endif
+ #if CONFIG_UI_KAWAII && CONFIG_UI_COLOR && CONFIG_UI_BUBBLES
+     if (argc > 1 && !strcmp(argv[1], "--bubbles")) { bubble_checks(); return fails != 0; }
++    if (argc > 1 && !strcmp(argv[1], "--wavex")) { wavex_checks(); return fails != 0; }
+ #endif
+ #if CONFIG_UI_COLOR
+     if (argc > 1 && !strcmp(argv[1], "--black-orange")) { black_orange_checks(); return fails != 0; }
