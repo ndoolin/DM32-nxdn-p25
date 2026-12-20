@@ -65,13 +65,14 @@ diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
 index 505b7c1..dcac272 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -4033,6 +4033,11 @@ static void bubble_checks(void)
+@@ -4033,6 +4033,12 @@ static void bubble_checks(void)
  				{ "tx", "pttdown expect:shows=TX expect:shows=TS1" },
  				{ "split", "down pttdown expect:shows=147.660 expect:hides=147.060" },
  				{ "dtmf", "down pttdown dtmf:1324 expect:shows=1324" },
 +				// PTT refused (here the TX timeout; on air also a DMR repeater that did not answer): the
 +				// reason on the same Bubble card, not the Classic Home
 +				{ "denied", "pttdown norepeater expect:shows=NO_TX expect:shows=No_repeater_answered expect:shows=TS1" },
++				{ "denied-ts2", "quick 2 back expect:ts=2 pttdown norepeater expect:shows=NO_TX expect:shows=No_repeater_answered expect:shows=TS2 wait:4000 expect:shows=Check_CC_and_range" },
 +				{ "denied-fm", "down pttdown timeout expect:shows=NO_TX expect:shows=Valley_rpt" },
 +				{ "denied-vfo", "vfokey pttdown timeout expect:shows=NO_TX expect:vfo=1" },
  #if CONFIG_MDC1200
