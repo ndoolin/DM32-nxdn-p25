@@ -11,7 +11,9 @@ language builder changes associated with those labels, and experimental
 Phase 2 data-reception changes are excluded from the integration tree and
 build driver. Existing multi-mode Link, saved Link targets and the existing
 Phase 2 patch series remain intact. Phase 1 trunk receive hold is enabled
-only for the standard P25 Phase 1 build, not the Phase 2 profile.
+only for the standard P25 Phase 1 build, not the Phase 2 profile. Hold 9
+releases a held group or pins an eligible received group; otherwise it falls
+through to the original Link/speed-dial behavior.
 
 The standard image integrates the NXDN/dPMR receive filter, NXDN scrambler
 refresh and matching CPS controls, contact renaming, and Phase 1 P25T receive

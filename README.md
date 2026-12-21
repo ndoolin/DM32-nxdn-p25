@@ -400,8 +400,7 @@ del grupo aunque el sistema le asigne otra frecuencia de voz. Funciona también 
 
 Mantén pulsado **9** de nuevo, incluso entre llamadas, para soltar el grupo y reanudar el escaneo si
 estaba activo. Cambiar de canal también borra la selección. Es un ajuste temporal de recepción.
-El destino del PTT, la afiliación y el codeplug se mantienen. **Sin TG activo** indica que necesitas
-esperar a una llamada de grupo para fijarla.
+El destino del PTT, la afiliación y el codeplug se mantienen. Sin un grupo activo ni una selección fijada, mantener pulsado **9** conserva la marcación rápida.
 
 ## Recepción P25 en redes simulcast
 
@@ -831,6 +830,7 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 **P25T Phase 1 talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
 The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
 Hold **9** again to release the group and resume an active scan. This also works between calls.
+When no group is eligible and no hold is active, hold **9** keeps normal speed-dial behavior.
 Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
 
 Open firmware for the Baofeng DM-32UV with DMR (Tier II and Tier III), P25 Phase 1, NXDN48/NXDN96,

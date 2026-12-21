@@ -215,81 +215,28 @@ index 341becf..f893f7a 100644
 +#endif
  #endif
  #if CONFIG_NXDN
-diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index 5155bf5..0aa2e4a 100644
---- a/core/ui/lang/es.po
-+++ b/core/ui/lang/es.po
-@@ -6278,4 +6278,9 @@ msgid "RAN only"
- msgstr "Solo RAN"
- 
-+#: core/ui/ui_app.c
-+msgctxt "P25T_NO_ACTIVE_TG"
-+msgid "No active TG"
-+msgstr "Sin TG activo"
-+
- #: core/ui/ui_screens.c
- msgctxt "HOME_STATE_P25T_HUNT"
-diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index 3abfeb5..057f162 100644
---- a/core/ui/lang/fr.po
-+++ b/core/ui/lang/fr.po
-@@ -6278,4 +6278,9 @@ msgid "RAN only"
- msgstr "RAN seul"
- 
-+#: core/ui/ui_app.c
-+msgctxt "P25T_NO_ACTIVE_TG"
-+msgid "No active TG"
-+msgstr "Aucun TG actif"
-+
- #: core/ui/ui_screens.c
- msgctxt "HOME_STATE_P25T_HUNT"
-diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index 18d8297..b2f9c16 100644
---- a/core/ui/lang/it.po
-+++ b/core/ui/lang/it.po
-@@ -6278,4 +6278,9 @@ msgid "RAN only"
- msgstr "Solo RAN"
- 
-+#: core/ui/ui_app.c
-+msgctxt "P25T_NO_ACTIVE_TG"
-+msgid "No active TG"
-+msgstr "Nessun TG attivo"
-+
- #: core/ui/ui_screens.c
- msgctxt "HOME_STATE_P25T_HUNT"
-diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index 04339a6..3a69783 100644
---- a/core/ui/lang/zh.po
-+++ b/core/ui/lang/zh.po
-@@ -6280,4 +6280,9 @@ msgid "RAN only"
- msgstr "仅 RAN"
- 
-+#: core/ui/ui_app.c
-+msgctxt "P25T_NO_ACTIVE_TG"
-+msgid "No active TG"
-+msgstr "无 TG"
-+
- #: core/ui/ui_screens.c
- msgctxt "HOME_STATE_P25T_HUNT"
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
 index 16318a6..da7f0f2 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
-@@ -1707,4 +1707,18 @@ bool ui_home_key(const input_event_t *ev)
+@@ -1707,4 +1707,21 @@ bool ui_home_key(const input_event_t *ev)
  	}
  	if (d >= 0 && ev->gesture == GESTURE_LONG && !view->vfo) {
 +#if CONFIG_P25_TRUNK
 +		if (d == 9 && !view->hotspot && view->ch.mode == RADIO_MODE_P25 &&
 +		    view->ch.kind == CODEPLUG_KIND_P25_TRUNK) {
 +			const radio_p25_view_t *p = &view->p25;
-+			if (p->held_tg)
++			// Consume Hold 9 only to release an existing hold or pin a valid group.
++			// Otherwise preserve the fork's normal Link/speed-dial route.
++			if (p->held_tg) {
 +				radio_req_p25_hold(view->channel_number, 0);
-+			else if (p->trunk == RADIO_P25_TRUNK_VOICE && p->treq != P25_REQ_TALK &&
-+				 !(p->flags & RADIO_P25_UNIT) && p->dst && p->dst <= UINT16_MAX)
++				return true;
++			}
++			if (p->trunk == RADIO_P25_TRUNK_VOICE && p->treq != P25_REQ_TALK &&
++			    !(p->flags & RADIO_P25_UNIT) && p->dst && p->dst <= UINT16_MAX) {
 +				radio_req_p25_hold(view->channel_number, (uint16_t)p->dst);
-+			else
-+				ui_toast(TR(P25T_NO_ACTIVE_TG, "No active TG"));
-+			return true;
++				return true;
++			}
 +		}
 +#endif
  		static char msg[48];
@@ -349,7 +296,7 @@ diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vf
 index 26f3a05..51b02d4 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
-@@ -393,7 +393,10 @@ on a computer ([P25 and NXDN in the editor](04-programming.md#p25-and-nxdn)). A
+@@ -393,7 +393,11 @@ on a computer ([P25 and NXDN in the editor](04-programming.md#p25-and-nxdn)). A
  - A system set to listen only, a channel set to RX only, or one without a unit ID or talkgroup never transmits: PTT
    says "RX only".
 -- Calls to other talkgroups are followed only when the channel is set to follow every group of the system.
@@ -359,6 +306,7 @@ index 26f3a05..51b02d4 100644
 +- On Home, hold **9** while receiving a group call. **HOLD TG** and the number stay visible between replies.
 +  The radio follows that group even when the site assigns a different voice channel. An active zone scan pauses.
 +  Hold **9** again, even between calls, to restore normal reception and let the scan continue.
++  When no group is eligible and no hold is active, hold 9 keeps normal speed-dial behavior.
 +  Changing channels clears the hold. It never changes your PTT target or your saved channel.
 +- Zone scan can visit trunked channels. Dual watch skips them.
  - This has run against a test control channel only, not yet on a working system.
@@ -535,7 +483,7 @@ diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
 index 274b2b4..d02b828 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
-@@ -185,4 +185,12 @@ static const flow_t flows[] = {
+@@ -185,4 +185,20 @@ static const flow_t flows[] = {
  	{ "P25 dual watch: A in P25", "dlmode:p25", "quick 7", "dual=1 sel=A shows=P25 hides=No_tone hides=12.5k", 2, false },
  #if CONFIG_P25_TRUNK
 +	{ "P25T hold on the followed group", "dlmode:p25 p25t:3,65001,451012500,452012500,0B4",
@@ -544,7 +492,15 @@ index 274b2b4..d02b828 100644
 +	  "p25t:2,0,451012500,0,0B4", "screen=home shows=HOLD_TG_201", 0, false },
 +	{ "P25T release from the control channel", "dlmode:p25 p25t:3,201 long:9 p25t:2",
 +	  "long:9", "screen=home hides=HOLD_TG shows=Control_channel", 1, false },
-+	{ "P25T idle has no active talkgroup", "dlmode:p25 p25t:2,201",
-+	  "long:9", "toast=No_active_TG hides=HOLD_TG", 1, false },
++	{ "P25T idle keeps speed dial 9", "dlmode:p25 p25t:2,201",
++	  "long:9", "toast=Speed_dial_9_unavailable hides=HOLD_TG netcalls=0", 1, false },
++	{ "P25T no group keeps speed dial 9", "dlmode:p25 p25t:3,0",
++	  "long:9", "toast=Speed_dial_9_unavailable hides=HOLD_TG netcalls=0", 1, false },
++	{ "P25T out of range group keeps speed dial 9", "dlmode:p25 p25t:3,65536",
++	  "long:9", "toast=Speed_dial_9_unavailable hides=HOLD_TG netcalls=0", 1, false },
++	{ "P25T private call keeps speed dial 9", "dlmode:p25 p25t:3,201 p25rx:3101234,201,u",
++	  "long:9", "toast=Speed_dial_9_unavailable hides=HOLD_TG netcalls=0", 1, false },
++	{ "P25T release restores idle speed dial 9", "dlmode:p25 p25t:3,201 long:9 p25t:2 long:9",
++	  "long:9", "toast=Speed_dial_9_unavailable hides=HOLD_TG netcalls=0", 1, false },
  	{ "P25 hunt hides the old NAC", "dlmode:p25 p25t:2,201,451012500,0,A27", "p25t:1,201,451025000,0,A27",
  	  "screen=home shows=CC_451.025 shows=NAC_--- hides=A27 hides=451.0125", 0, false },
