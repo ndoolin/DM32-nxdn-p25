@@ -26,7 +26,7 @@ class BuildTreeGuards(unittest.TestCase):
                 self.assertEqual(applied.count(build_current.PATCH_DIR / 'weak-uhf-rx.patch'), int(enabled))
 
     def test_phase2_tracking_requires_phase2_and_follows_simulcast(self):
-        for options in ([], ['--p25-phase2']):
+        for options in ([], ['--p25-phase2'], ['--extended-fm']):
             with self.subTest(options=options), patch('sys.argv', ['build_current.py', *options]), \
                     patch.object(build_current, 'check_monitor_cw'), \
                     patch.object(build_current, 'prepare'), \
@@ -41,9 +41,26 @@ class BuildTreeGuards(unittest.TestCase):
                 self.assertEqual(applied.count('registry-make-env.patch'), 1)
                 self.assertEqual(applied.count('factory-centered-scroll-ci.patch'), 1)
                 self.assertEqual(applied.count('radio-issues-dec14.patch'), 1)
+                # The fork replaces stock WIRES-X with the multimode Link implementation.
+                # Upstream WIRES-X and Phase 2 data overlays are intentionally excluded.
+                for deferred in ('ysf-room-memory.patch', 'wiresx-status-confirmation.patch',
+                                 'ysf-wiresx-directory.patch', 'ysf-wiresx-reply-diagnostics.patch',
+                                 'dm32-ysf-budget.patch', 'data-rx.patch', 'pocsag-ric.patch'):
+                    self.assertNotIn(deferred, applied)
+                self.assertEqual(applied.count('p25-trunk-manual-hold.patch'), int('--p25-phase2' not in options))
+                if '--p25-phase2' not in options:
+                    self.assertLess(applied.index('link-wiresx.patch'), applied.index('p25-trunk-manual-hold.patch'))
+                for incoming in ('nxdn-scrambler-refresh.patch', 'rename-contact.patch', 'nxdn-rx-filter.patch'):
+                    self.assertEqual(applied.count(incoming), 1)
                 tracking = 'p25-phase2-rx-tracking.patch'
-                self.assertEqual(applied.count(tracking), int(bool(options)))
-                if options:
+                self.assertEqual(applied.count('extended-fm.patch'), int('--extended-fm' in options))
+                if '--extended-fm' in options:
+                    command = run.call_args_list[-1].args
+                    self.assertIn('BUILD=build/dm32-ext-fm', command)
+                    self.assertIn('GITVERSION=eeb1b0ef-xfm', command)
+                    self.assertIn('CONFIG_SATELLITE_TLE=n', command)
+                self.assertEqual(applied.count(tracking), int('--p25-phase2' in options))
+                if '--p25-phase2' in options:
                     self.assertLess(applied.index('p25-simulcast.patch'), applied.index(tracking))
 
     def test_caller_extensions_build_with_the_registry_fix(self):
