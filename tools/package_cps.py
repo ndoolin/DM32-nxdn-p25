@@ -105,6 +105,10 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("apply", str(ASSETS / "networks.patch"))
         # The Channels tab's mode tabs: All, and a tab per mode with its own fields (the fork's, merged from PR #453)
         git("apply", str(ASSETS / "channel-tabs.patch"))
+        git("apply", "-C1", str(ASSETS / "nxdn-scrambler.patch"))
+        shutil.copyfile(ASSETS / "nxdn-scrambler.test.mjs", tree / "tests/nxdn-scrambler.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/nxdn-scrambler.test.mjs")], check=True)
+        subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # Network directories and the NXDN ID list: the Networks tab's lists, the ID databases tab, read and write
         git("apply", str(ASSETS / "directories.patch"))
         # Every radio-wide setting as a codeplug key, in a Settings area with sub-tabs; the side keys; the D-STAR message

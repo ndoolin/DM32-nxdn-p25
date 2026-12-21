@@ -1,5 +1,9 @@
 # DM32-nxdn-p25 — NXDN-P25-DM32 multimodo para el Baofeng DM-32UV
 
+## Upstream integration candidate
+
+This branch retains the existing multi-mode Link system and imports compatible changes from the original repository. The original WIRES-X room-memory, directory, reply-confirmation and CPS CSV overlays are retained as source but not enabled. See [integration status](docs/upstream-sync.md). The standard build retains its existing transmit limits.
+
 ## This branch: usability first
 
 This branch (`research/network-link`) is a fork of
@@ -388,6 +392,17 @@ El editor reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capac
 Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
 
 
+## Fijar un grupo en P25T
+
+En la pantalla principal, mantén pulsado **9** mientras escuchas una llamada de grupo P25T.
+Verás **HOLD TG** y el número del grupo. El escaneo de zona se pausa y la radio sigue las respuestas
+del grupo aunque el sistema le asigne otra frecuencia de voz. Funciona también sin escaneo de zona.
+
+Mantén pulsado **9** de nuevo, incluso entre llamadas, para soltar el grupo y reanudar el escaneo si
+estaba activo. Cambiar de canal también borra la selección. Es un ajuste temporal de recepción.
+El destino del PTT, la afiliación y el codeplug se mantienen. **Sin TG activo** indica que necesitas
+esperar a una llamada de grupo para fijarla.
+
 ## Recepción P25 en redes simulcast
 
 La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.
@@ -395,6 +410,15 @@ La compensación experimental de ecos viene activada en el receptor P25 Fase 1, 
 Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
+
+Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
+
+## Corregir el nombre de un contacto
+
+En **Contactos**, selecciona el contacto, pulsa **#** y elige **Renombrar**.
+Corrige el nombre y confirma con **OK**. Se conserva el número de contacto,
+el ID, el tipo y la ranura. Las listas RX siguen apuntando al mismo registro.
+Para borrar contactos o cambiar la composición de una lista RX, usa el CPS.
 
 ## Modos digitales
 
@@ -624,6 +648,7 @@ pierde, por ahora:
 |---|---|
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
 | P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
+| RX de datos (fase 2) | [ACARS, VDL2 beta y POCSAG](docs/data-rx.md) en Herramientas → RX de datos. Solo recepción. Pruebas de señal simulada, pendientes de validación en radio. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 
@@ -648,6 +673,25 @@ Al entrar en **PC Loader** desde el firmware, la foto del gato aparece en todos
 los temas junto con el estado de conexión y la indicación para salir. La pantalla
 la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
 PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
+
+### FM fuera de banda nominal en la imagen experimental
+
+Para transmitir en **todos los modos disponibles** en 200–350 MHz, usa
+`python3 tools/build_current.py --extended-tx`. La imagen **-xtx** permite FM, DMR, P25, NXDN,
+YSF, M17 y D-STAR en el VFO y en memorias con TX autorizado. Conserva los límites de
+excitación del amplificador durante las ráfagas digitales. Los canales de solo recepción,
+AM y AUTO siguen sin transmitir. Esta opción es experimental y requiere validación de RF en banco.
+
+La opción `python3 tools/build_current.py --extended-fm` genera una imagen separada con el sufijo
+`-xfm`. Habilita 200–350 MHz para recepción y PTT manual en FM estrecha (12,5 kHz), incluso con
+**RX past bands** desactivado. Elige FM en el VFO o una memoria autorizada para TX. Se conservan los bloqueos
+de los canales de solo recepción, de los modos digitales y del hotspot en ese intervalo. La compilación
+normal conserva sus límites anteriores.
+
+El equipo requiere datos de calibración válidos y limita la excitación del amplificador. La potencia indicada
+en pantalla no es una medida de salida en este intervalo. La sensibilidad, la potencia y las emisiones
+espurias están pendientes de medición. Verifica el equipo en banco con carga de 50 Ω y analizador antes
+de usar una antena. Transmite únicamente en las frecuencias y condiciones autorizadas.
 
 ### WIRES-X desde el DM-32UV
 
@@ -777,6 +821,7 @@ Apoyar en Ko-fi o regalar un radio es apoyar mi tiempo de desarrollo. El firmwar
 - **RadioFoundry**: The RadioFoundry Authors (MIT; avisos conservados en el parche).
 - Fila de modo con AM, recepción ampliada, DMon en P25/NXDN, AES-256 en DMR/P25/NXDN, tonos de permiso estilo Motorola y la
   serie anterior: **lyra XE1POC**.
+- **[ea1nk](https://github.com/ea1nk)**: filtro de recepción RRC de 31 coeficientes y compensación inversa sinc para mejorar la sensibilidad de NXDN48, NXDN96 y dPMR ([PR #551](https://github.com/donttellmeimcute/DM32-nxdn-p25/pull/551)); incluye mediciones de banco y simulaciones. La mejora en sensibilidad RF depende del equipo y queda pendiente de validar en la revisión integrada.
 - **9V1BF** ayudó a mejorar D-STAR con capturas de RF y pruebas de interoperabilidad con el IC-705.
 - **Jim Ancona (N1ADJ)** y el **M17 Project**: suite de conformidad y vectores usados en la [prueba local de CRC‑16 de M17](docs/m17-crc-conformance.md).
 
@@ -785,6 +830,11 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 ---
 
 ## English summary
+
+**P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
+The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
+Hold **9** again to release the group and resume an active scan. This also works between calls.
+Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
 
 Open firmware for the Baofeng DM-32UV with DMR (Tier II and Tier III), P25 Phase 1, NXDN48/NXDN96,
 M17, YSF (V/D-1, DN and VW), D-STAR DV simplex, FM and AM receive. D-STAR is available in the VFO and stored

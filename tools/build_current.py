@@ -197,7 +197,7 @@ def out(*args, cwd=None):
 	return subprocess.check_output([str(a) for a in args], cwd=cwd, text=True).strip()
 
 
-def prepare(tree, dstar=False):
+def prepare(tree, dstar=False, data_rx=False):
 	if not (tree / '.git').exists():
 		tree.mkdir(parents=True, exist_ok=True)
 		if any(tree.iterdir()):
@@ -280,6 +280,8 @@ def prepare(tree, dstar=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-scope-waterfall.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'gps-list-mixed-rx.patch', cwd=tree)
 	shutil.copyfile(ROOT / 'experimental/sonde/imet.h', tree / 'core/aprs/imet.h')
+	if data_rx:
+		shutil.copyfile(ROOT / 'experimental/data-rx/data_rx.h', tree / 'core/radio/data_rx.h')
 	run('git', 'apply', '--binary', PATCH_DIR / 'imet-sonde-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue127-131-139-dmr.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue125-pin-migration.patch', cwd=tree)
@@ -487,6 +489,12 @@ def check_monitor_cw():
 		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
 		    ROOT / 'experimental/sonde/test_imet.c', '-lm', '-o', binary)
 		run(binary)
+	with tempfile.TemporaryDirectory(prefix='dm-data-rx-') as tmp:
+		binary = Path(tmp) / 'data-rx-test'
+		run(*shlex.split(os.environ.get('HOSTCC', 'cc')), '-std=c11',
+		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
+		    ROOT / 'experimental/data-rx/test_data_rx.c', '-lm', '-o', binary)
+		run(binary)
 
 
 def apply_branch_series(tree, dstar=True):
@@ -669,11 +677,18 @@ def main():
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
 	                help='override the measured Phase 2 TX profiles in targets/dm32-p25-phase2-tx.json')
+	extended = ap.add_mutually_exclusive_group()
+	extended.add_argument('--extended-tx', action='store_true',
+	                      help='experimental multimode RX/TX, 200-350 MHz, in a separate build directory')
+	extended.add_argument('--extended-fm', action='store_true',
+	                help='experimental manual narrow FM, 200-350 MHz, in a separate build directory')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
+	if (args.extended_fm or args.extended_tx) and args.bench_tx_1p25m:
+		ap.error('select only one experimental TX profile')
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
 	if args.p25_phase2 and 'p25' in args.without:
@@ -718,7 +733,7 @@ def main():
 	for feature in sorted(caller):
 		if feature.split('-')[0] in disabled:
 			ap.error('--extension %s needs its digital mode enabled' % feature)
-	prepare(tree, dstar=True)
+	prepare(tree, dstar=True, data_rx=args.p25_phase2)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
@@ -812,6 +827,17 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-symbol-comment.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'my-radio-digital-identity.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'squelch-level-one.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-scrambler-refresh.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'rename-contact.patch', cwd=tree)
+	# NXDN and dPMR: the receive filter their standards give (root raised cosine and inverse sinc) in the soft modem
+	run('git', 'apply', '--binary', PATCH_DIR / 'nxdn-rx-filter.patch', cwd=tree)
+	if args.extended_fm or args.extended_tx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
+	if args.extended_tx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
+	if args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
+		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-ric.patch', cwd=tree)
 	# The start-up task's deepest path without the settings copy on it: more of its stack free
 	run('git', 'apply', '--binary', PATCH_DIR / 'start-identity-stack.patch', cwd=tree)
 	# UTM / MGRS in integers (and the iMet coordinates, experimental/sonde/imet.h): nothing else links double and its
@@ -821,7 +847,11 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'div64.patch', cwd=tree)
 	# This branch's series, after every patch of the fork's (it has the fork's caller, networks, repeater and units
 	# overlays built in)
+	# Keep the fork's Link implementation; original WIRES-X room/directory/status patches
+	# require a separate refit (docs/upstream-sync.md).
 	apply_branch_series(tree)
+	# Trunked P25 has no Link target: handle hold 9 before the generic Link/speed-dial route.
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)
@@ -854,6 +884,12 @@ def main():
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
+	extended_options = ()
+	if args.extended_fm or args.extended_tx:
+		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
+		profile = 'tx' if args.extended_tx else 'fm'
+		extended_options = (f'BUILD=build/dm32{variant_suffix}-ext-{profile}',)
+		version = version[:11] + '-x' + profile
 	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	          or args.p25_phase2 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.lto or extra
 	          or not args.hotspot or not args.ui_kawaii)
@@ -893,7 +929,7 @@ def main():
 	# reach it through the environment (CONFIG_NET_HTTP=y stops on a board without TCP)
 	run('make', 'BOARD=dm32', 'CROSS=' + args.cross, 'registry', cwd=tree)
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
-	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
+	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *extended_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
 
 
