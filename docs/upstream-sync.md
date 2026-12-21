@@ -12,7 +12,9 @@ renaming, and P25T receive talkgroup hold. The P25T hold key is routed before
 the generic Link shortcut; it applies only to trunked P25 reception.
 The existing Bubble and Classic UI patches and display-settings persistence
 remain in the build pipeline. Optional experimental profiles are not part of
-the standard release.
+the standard release. The original experimental ACARS/VDL2/POCSAG additions
+conflict with the Link Tools menu in the Phase 2 image. Their patches are
+retained but not applied, preserving the existing Phase 2 feature set.
 
 ## Deferred overlays
 

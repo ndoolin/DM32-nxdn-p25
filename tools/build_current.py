@@ -835,9 +835,7 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
-	if args.p25_phase2:
-		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
-		run('git', 'apply', '--binary', PATCH_DIR / 'pocsag-ric.patch', cwd=tree)
+	# Data RX changes overlap the Link Tools menu; retain the prior Phase 2 profile until refit.
 	# The start-up task's deepest path without the settings copy on it: more of its stack free
 	run('git', 'apply', '--binary', PATCH_DIR / 'start-identity-stack.patch', cwd=tree)
 	# UTM / MGRS in integers (and the iMet coordinates, experimental/sonde/imet.h): nothing else links double and its
