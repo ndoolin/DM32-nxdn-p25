@@ -1,0 +1,177 @@
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -264,6 +264,9 @@
+ 		c = 'o';
+ 	else if (c >= FONT_LATIN1_FIRST)
+ 		c = (uint8_t)font_fold((char)c);
++	// The larger faces omit underscores. Reuse the dash at the baseline for entry blanks.
++	if (c == '_' && c > fc->last)
++		c = '-';
+ 	if (c > fc->last && c >= 'a' && c <= 'z')
+ 		c = (uint8_t)(c - 32);
+ 	if (c < 0x20 || c > fc->last)
+@@ -303,7 +306,8 @@
+ 		int bpr = (g->w * 2 + 7) / 8;
+ 		const uint8_t *row = fc->bits + g->off;
+ 		for (int r = 0; r < g->h; r++, row += bpr) {
+-			int yy = base + g->top + r, run0 = -1;
++			int top = *s == '_' && fc->last < '_' ? 2 : g->top;
++			int yy = base + top + r, run0 = -1;
+ 			unsigned run_a = 0;
+ 			for (int col = 0; col <= g->w; col++) {
+ 				unsigned a = col < g->w ? (row[col >> 2] >> (6 - 2 * (col & 3))) & 3u : 0u;
+@@ -671,6 +675,13 @@
+ #endif
+ }
+ 
++// The warning color on a Bubble card: amber, darker on the light and green cards
++static color_t cu_warn(void)
++{
++	return ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY || ui_style == UI_STYLE_BUBBLE_LIGHT_PINK ||
++	       ui_style == UI_STYLE_BUBBLE_GREEN ? RGB565(72, 34, 0) : CU_AMBER;
++}
++
+ #if CONFIG_DUAL_WATCH
+ static void cu_dual_pane(const ui_state_t *s, int i, int y, int ph)
+ {
+@@ -709,7 +720,8 @@
+ 	dual_name(s, i, frame->buf, sizeof frame->buf);
+ 	cu_upper(frame->up, sizeof frame->up, frame->buf);
+ 	const font_t *nf[] = { L->large, L->medium, L->small };
+-	cu_text(cu_font_for(nf, 3, frame->up, tw_max), tx0, y + 36, frame->up, main, CU_LEFT, tw_max);
++	cu_text(cu_font_for(nf, 3, frame->up, tw_max), tx0, y + 36, frame->up,
++		sel && p->vfo && s->entry ? cu_warn() : main, CU_LEFT, tw_max);
+ 	// What PTT talks to and the channel's settings, or the caller while a call comes in
+ 	sb_init(&b, frame->buf, sizeof frame->buf);
+ 	if (rx) {
+@@ -741,7 +753,8 @@
+ {
+ 	if (cu_tx_denied(v, s))
+ 		return true;
+-	if (s->home_compact_dual || s->large_text || s->entry || s->scanning ||
++	// While typing, use the two Bubble panes even if the idle view is compact or large text.
++	if ((!s->entry && (s->home_compact_dual || s->large_text)) || s->scanning ||
+ 	    v->state >= RS_TX || v->temporary || board_hwopt_pending())
+ 		return false;
+ 	cu_pal();
+@@ -873,13 +886,6 @@
+ // Use the same channel fields as standard Home for scanning, temporary changes,
+ // trunk following and large text. Save the shared layout in the existing page
+ // buffer so the next screen uses its own colors and the UI stack stays small.
+-// The warning color on a Bubble card: amber, darker on the light and green cards
+-static color_t cu_warn(void)
+-{
+-	return ui_style == UI_STYLE_BUBBLE_TAN || ui_style == UI_STYLE_BUBBLE_SKY || ui_style == UI_STYLE_BUBBLE_LIGHT_PINK ||
+-	       ui_style == UI_STYLE_BUBBLE_GREEN ? RGB565(72, 34, 0) : CU_AMBER;
+-}
+-
+ static __attribute__((noinline)) void cu_channel_details(const radio_view_t *v, const ui_state_t *s)
+ {
+ 	ui_layout_t *L = &ui_layout;
+@@ -956,6 +962,22 @@
+ 		CU_TAN, CU_CENTER, width - 2 * (side + 6));
+ }
+ 
++// Use the standard frequency formatter, but keep the Bubble status, card and footer during keypad entry.
++static __attribute__((noinline)) void cu_frequency_entry(const radio_view_t *v, const ui_state_t *s)
++{
++	int left = CU_STRIP_X_PAD, width = gfx_width() - 2 * left, center = gfx_width() / 2;
++	int top = CU_BODY_Y, bottom = gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP;
++	char *digits = cu_buf.page.home.buf;
++	home_entry_text(s, digits, sizeof cu_buf.page.home.buf);
++	gfx_clear(CU_BG);
++	cu_strip(v, s, v->state, NULL);
++	cu_bubble(left, top, width, bottom - top, 10, CU_BOX);
++	cu_channel_header(v, s, top + 16, width - 24);
++	cu_text_px(40, center, (top + bottom) / 2, digits, cu_warn(), CU_CENTER, width - 24);
++	cu_bottom(s, home_hint(v, s), false);
++	ui_draw_banner(s);
++}
++
+ // Reuse the regular TX rows, including the actual split frequency, time-out,
+ // privacy, access state and DTMF digits. The caller restores the palette.
+ static int cu_tx_card(const radio_view_t *v, const ui_state_t *s)
+@@ -1011,6 +1033,10 @@
+ 	if (s->dual.on)
+ 		return false;	// the stock Home hands dual watch to ui_draw_home_dual, which this style also draws
+ #endif
++	if (s->entry && v->state < RS_TX && !v->hotspot && gfx_width() >= 200 && gfx_height() >= 300) {
++		cu_frequency_entry(v, s);
++		return true;
++	}
+ #if CONFIG_MDC1200
+ 	// The detailed card renders both a live ID and the most recent ID with age.
+ 	if (mdc_channel(v) && v->state < RS_TX && !s->entry && !v->hotspot && !v->bcast &&
+@@ -1105,7 +1131,7 @@
+ 	cu_bubble(mx, my, mw, mh, 10, CU_BOX);
+ 	cu_channel_header(v, s, my + 10, inner);
+ 
+-	// The name is the memory channel or the VFO frequency. Entry uses the stock screen.
++	// The name is the memory channel or the VFO frequency.
+ 	if (v->vfo) {
+ 		sb_init(&b, frame->buf, sizeof frame->buf);
+ 		sb_freq(&b, v->ch.rx_hz);
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -4366,6 +4366,17 @@
+ 				{ "mdc-empty", "mdc:quiet expect:hides=0644" },
+ #endif
+ 				{ "vfo", "vfokey expect:vfo=1" },
++				{ "frequency-entry", "vfokey 1 4 6 5 expect:entry=1465 expect:showsraw=146.5__" },
++				{ "frequency-ghz", "vfokey extended-bands 1 1 2 0 0 0 0 0 0 expect:shows=1120.00000" },
++				{ "frequency-dmr", "vfokey dlmode:dmr 4 5 3 6 expect:mode=dmr expect:entry=4536 expect:showsraw=453.6__" },
++				{ "frequency-delete", "vfokey 1 4 6 5 back expect:entry=146 expect:showsraw=146.___" },
++				{ "frequency-tune", "vfokey 1 4 6 5 5 ok expect:freq=146550000 expect:entry=none" },
++				{ "frequency-cancel", "vfokey 1 back expect:entry=none expect:freq=146520000" },
++				{ "frequency-large", "vfokey 1 4 6 5 expect:entry=1465 expect:showsraw=146.5__" },
++				{ "frequency-dual", "quick 7 ctx 1 vfokey tune:a 1 4 6 5 expect:dual=1 expect:sel=B expect:entry=1465 expect:showsraw=146.5__" },
++				{ "frequency-dual-compact", "quick 7 ctx 1 vfokey tune:a 1 4 6 5 expect:dual=1 expect:sel=B expect:entry=1465 expect:showsraw=146.5__" },
++				{ "frequency-dual-large", "quick 7 ctx 1 vfokey tune:a 1 4 6 5 expect:dual=1 expect:sel=B expect:entry=1465 expect:showsraw=146.5__" },
++				{ "frequency-dual-tune", "quick 7 ctx 1 vfokey tune:a 1 4 6 5 5 0 0 ok wait:1000 expect:bfreq=146550000 expect:entry=none" },
+ 				{ "return", "vfokey vfokey expect:vfo=0 expect:mode=dmr expect:shows=#3" },
+ 				{ "fm", "vfokey vfokey down expect:vfo=0 expect:mode=fm expect:shows=#2" },
+ 				{ "scan", "scankey expect:scanning=1 expect:shows=SCAN" },
+@@ -4397,8 +4408,10 @@
+ 				ui_apply_setting(UI_SET_CLASSIC_STYLE, style);
+ 				if (!strcmp(name, "tint"))
+ 					ui_apply_setting(UI_SET_HOME_TEXT_COLOR, UI_ACCENT_BLUE);
+-				if (!strcmp(name, "large"))
++				if (!strcmp(name, "large") || !strcmp(name, "frequency-large") || !strcmp(name, "frequency-dual-large"))
+ 					ui_apply_setting(UI_SET_LARGE_TEXT, 1);
++				if (!strcmp(name, "frequency-dual-compact"))
++					ui_apply_setting(UI_SET_HOME_COMPACT_DUAL, 1);
+ 				sim_set_shot_dir(shots, prefix);
+ 				snprintf(cmd, sizeof cmd, "%s wait:2000 expect:screen=home%s%s",
+ 					memories[i].keys, shots ? " shot:" : "", shots ? name : "");
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -22,7 +22,11 @@
+ A refused PTT (NO TX: a DMR repeater that did not answer, RX only, the TX timeout) uses the same cards, in a
+ memory or the VFO, with the reason in the activity card until PTT is let go.
+ The renderer restores the shared layout and colors before drawing the footer and banners.
+-The host Bubble flows exercise the VFO round trip and check card colors on both portrait sizes.
++During VFO frequency entry, the Bubble card shows the typed digits and blank positions using the standard
++frequency formatter and tune/delete hint. In dual watch, both marked panes remain visible and the selected
++VFO shows the input in the edit color, even when the idle display is compact or large text. The previous
++layout returns after entry ends. The host Bubble flows exercise the VFO round trip and check card colors
++on both portrait sizes.
+ 
+ Bubble lists (`cu_list` in `custom_ui.inc`, 240 px wide and 300 px high or more) take every list screen, also those with
+ a body or a header. A header (the Find query) is an outlined pill under the title; a body (a help line such as Link's
+diff --git a/docs/user/06-home-screen.md b/docs/user/06-home-screen.md
+--- a/docs/user/06-home-screen.md
++++ b/docs/user/06-home-screen.md
+@@ -12,7 +12,9 @@
+ style** to use it in the VFO and on saved channels. The channel number appears next to the zone on the main card.
+ During a zone scan or after a temporary change, the channel card shows the
+ standard channel fields, including the scan status or unsaved setting. Trunked channels keep
+-their system information. The selected palette stays active while you hold PTT.
++their system information. The selected palette stays active while you hold PTT or type a VFO frequency. During entry, the typed digits
++and blank positions use the selected Bubble style. In dual watch, the selected VFO shows the input in its
++pane, with both panes visible; the previous layout returns when you finish or cancel.
+ On FM the card shows the decoded MDC-1200 ID during reception and the last ID after the call.
+ Menus and lists use the same style: Link on every mode, Repeaters, Find and the message view show their help text
+ in a rounded card under the title and their rows as rounded pills, with the status bubble on top and the key hints at
