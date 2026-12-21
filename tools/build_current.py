@@ -197,7 +197,7 @@ def out(*args, cwd=None):
 	return subprocess.check_output([str(a) for a in args], cwd=cwd, text=True).strip()
 
 
-def prepare(tree, dstar=False, data_rx=False):
+def prepare(tree, dstar=False):
 	if not (tree / '.git').exists():
 		tree.mkdir(parents=True, exist_ok=True)
 		if any(tree.iterdir()):
@@ -280,8 +280,6 @@ def prepare(tree, dstar=False, data_rx=False):
 	run('git', 'apply', '--binary', PATCH_DIR / 'aprs-scope-waterfall.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'gps-list-mixed-rx.patch', cwd=tree)
 	shutil.copyfile(ROOT / 'experimental/sonde/imet.h', tree / 'core/aprs/imet.h')
-	if data_rx:
-		shutil.copyfile(ROOT / 'experimental/data-rx/data_rx.h', tree / 'core/radio/data_rx.h')
 	run('git', 'apply', '--binary', PATCH_DIR / 'imet-sonde-rx.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue127-131-139-dmr.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue125-pin-migration.patch', cwd=tree)
@@ -489,13 +487,6 @@ def check_monitor_cw():
 		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
 		    ROOT / 'experimental/sonde/test_imet.c', '-lm', '-o', binary)
 		run(binary)
-	with tempfile.TemporaryDirectory(prefix='dm-data-rx-') as tmp:
-		binary = Path(tmp) / 'data-rx-test'
-		run(*shlex.split(os.environ.get('HOSTCC', 'cc')), '-std=c11',
-		    '-Wall', '-Wextra', '-Werror', '-pedantic', '-Os',
-		    ROOT / 'experimental/data-rx/test_data_rx.c', '-lm', '-o', binary)
-		run(binary)
-
 
 def apply_branch_series(tree, dstar=True):
 	"""This branch's patches (jeffgus), on top of every patch of the fork's, including those main() applies after
@@ -733,7 +724,7 @@ def main():
 	for feature in sorted(caller):
 		if feature.split('-')[0] in disabled:
 			ap.error('--extension %s needs its digital mode enabled' % feature)
-	prepare(tree, dstar=True, data_rx=args.p25_phase2)
+	prepare(tree, dstar=True)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2.patch', cwd=tree)
 		run('git', 'apply', '--binary', PATCH_DIR / 'p25-phase2-rx-acquisition.patch', cwd=tree)
@@ -835,7 +826,6 @@ def main():
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
 	if args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
-	# Data RX changes overlap the Link Tools menu; retain the prior Phase 2 profile until refit.
 	# The start-up task's deepest path without the settings copy on it: more of its stack free
 	run('git', 'apply', '--binary', PATCH_DIR / 'start-identity-stack.patch', cwd=tree)
 	# UTM / MGRS in integers (and the iMet coordinates, experimental/sonde/imet.h): nothing else links double and its
@@ -845,11 +835,12 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'div64.patch', cwd=tree)
 	# This branch's series, after every patch of the fork's (it has the fork's caller, networks, repeater and units
 	# overlays built in)
-	# Keep the fork's Link implementation; original WIRES-X room/directory/status patches
-	# require a separate refit (docs/upstream-sync.md).
+	# Keep the fork's Link implementation; upstream WIRES-X changes are excluded.
 	apply_branch_series(tree)
-	# Trunked P25 has no Link target: handle hold 9 before the generic Link/speed-dial route.
-	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
+	# Enable the upstream trunk hold only in the standard Phase 1 profile.
+	# The existing experimental Phase 2 profile does not receive this change.
+	if not args.p25_phase2:
+		run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# Pack the final generated UI assets, without dropping languages or visual styles.
 	run('python3', ROOT / 'tools/pack_ui_assets.py', tree, cwd=tree)

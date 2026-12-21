@@ -2,7 +2,7 @@
 
 ## Upstream integration candidate
 
-This branch retains the existing multi-mode Link system and imports compatible changes from the original repository. The original WIRES-X room-memory, directory, reply-confirmation and CPS CSV overlays are retained as source but not enabled. See [integration status](docs/upstream-sync.md). The standard build retains its existing transmit limits.
+This branch retains the existing multi-mode Link system and imports compatible changes from the original repository. The original WIRES-X changes and experimental Phase 2 changes are excluded by request. See [integration status](docs/upstream-sync.md). The standard build retains its existing transmit limits.
 
 ## This branch: usability first
 
@@ -392,7 +392,7 @@ El editor reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capac
 Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
 
 
-## Fijar un grupo en P25T
+## Fijar un grupo en P25T (fase 1)
 
 En la pantalla principal, mantén pulsado **9** mientras escuchas una llamada de grupo P25T.
 Verás **HOLD TG** y el número del grupo. El escaneo de zona se pausa y la radio sigue las respuestas
@@ -410,8 +410,6 @@ La compensación experimental de ecos viene activada en el receptor P25 Fase 1, 
 Se probó con audio de discriminador a 8 kHz y ecos simulados. La entrada del módem carece de muestras I/Q, así que esta mejora tiene límites frente a distorsión LSM intensa. Falta validarla en redes reales. La transmisión no cambia.
 
 En la imagen experimental `-p25p2`, el receptor de voz TDMA también puede sincronizarse desde cualquiera de las dos cabeceras de una pareja fuerte. Sigue verificando la ranura, el grupo y el estado de cifrado antes de abrir el audio.
-
-Si el receptor no sincroniza, consulta [cómo comparar el canal de control con el VFO](docs/p25-phase2.md#when-a-control-channel-does-not-lock).
 
 ## Corregir el nombre de un contacto
 
@@ -648,7 +646,6 @@ pierde, por ahora:
 |---|---|
 | Cuatro claves AES en EEPROM (`0x7C00`) y la clave por canal en el byte `0x32` | Las claves van en el llavero del codeplug (CPS web, pestaña Radio). **Vuelve a cargar tus claves** después de actualizar y revisa los canales que tenían AES |
 | P25 fase 2 (TDMA) | [Compilación experimental para canales P25T](docs/p25-phase2.md). Incluye TX a baja potencia con la calibración de fábrica del DM‑32UV RF‑B. |
-| RX de datos (fase 2) | [ACARS, VDL2 beta y POCSAG](docs/data-rx.md): parches originales conservados, pendientes de integración con Link; no habilitado en esta rama. |
 | AES-256 en DMR por canal (byte `0x32`) | Selección por canal en el editor y en la radio. **Predeterminado de la radio** usa el ajuste general de privacidad |
 | Tema «Rosa», mensajes DMR de texto libre | El tema Rosa volvió como capa Kawaii (`CONFIG_UI_KAWAII`, `7c972f0`): tema rosa claro en toda la UI y foto de arranque. Los mensajes DMR de texto libre de la serie vieja siguen fuera; lo que trae esta base es DMR SMS/TMS de RadioFoundry |
 
@@ -831,7 +828,7 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 
 ## English summary
 
-**P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
+**P25T Phase 1 talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
 The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
 Hold **9** again to release the group and resume an active scan. This also works between calls.
 Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.

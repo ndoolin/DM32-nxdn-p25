@@ -42,13 +42,14 @@ class BuildTreeGuards(unittest.TestCase):
                 self.assertEqual(applied.count('factory-centered-scroll-ci.patch'), 1)
                 self.assertEqual(applied.count('radio-issues-dec14.patch'), 1)
                 # The fork replaces stock WIRES-X with the multimode Link implementation.
-                # Imported upstream overlays for that replaced subsystem are not applied until refitted.
+                # Upstream WIRES-X and Phase 2 data overlays are intentionally excluded.
                 for deferred in ('ysf-room-memory.patch', 'wiresx-status-confirmation.patch',
                                  'ysf-wiresx-directory.patch', 'ysf-wiresx-reply-diagnostics.patch',
-                                 'dm32-ysf-budget.patch'):
+                                 'dm32-ysf-budget.patch', 'data-rx.patch', 'pocsag-ric.patch'):
                     self.assertNotIn(deferred, applied)
-                self.assertEqual(applied.count('p25-trunk-manual-hold.patch'), 1)
-                self.assertLess(applied.index('link-wiresx.patch'), applied.index('p25-trunk-manual-hold.patch'))
+                self.assertEqual(applied.count('p25-trunk-manual-hold.patch'), int('--p25-phase2' not in options))
+                if '--p25-phase2' not in options:
+                    self.assertLess(applied.index('link-wiresx.patch'), applied.index('p25-trunk-manual-hold.patch'))
                 for incoming in ('nxdn-scrambler-refresh.patch', 'rename-contact.patch', 'nxdn-rx-filter.patch'):
                     self.assertEqual(applied.count(incoming), 1)
                 tracking = 'p25-phase2-rx-tracking.patch'
