@@ -1,12 +1,13 @@
 diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 --- a/core/ui/custom_ui.inc
 +++ b/core/ui/custom_ui.inc
-@@ -613,5 +613,39 @@
+@@ -613,5 +613,53 @@
  // ---- Home -----------------------------------------------------------------------------------------------------
  
 +// Keep the denial reason and remedy from the stock renderer; only the presentation changes.
 +static __attribute__((noinline)) bool cu_tx_denied(const radio_view_t *v, const ui_state_t *s)
 +{
++#if CONFIG_DMR
 +	if (v->state != RS_TX_DENIED || v->ch.mode != RADIO_MODE_DMR ||
 +	    v->hotspot || gfx_width() < 200 || gfx_height() < 300)
 +		return false;
@@ -22,8 +23,16 @@ diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 +	cu_bubble(left, top, width, 64, 10, CU_BOX);
 +	sb_init(&b, reason, sizeof reason);
 +	sb_freq(&b, v->ch.tx_hz);
-+	cu_text(ui_layout.small, cx, top + 16, v->vfo ? "VFO" : v->ch.name,
-+		CU_TAN, CU_CENTER, inner);
++	// Keep the effective DMR slot visible, including a temporary talkgroup/slot override.
++	char slot[8];
++	sbuf_t ts;
++	sb_init(&ts, slot, sizeof slot);
++	sb_str(&ts, "TS");
++	sb_u32(&ts, v->dmr.ts ? v->dmr.ts : v->ch.timeslot, 1);
++	int sw = cu_text(ui_layout.small, left + width - 10, top + 16, slot,
++		CU_TAN, CU_RIGHT, inner / 3);
++	cu_text(ui_layout.small, left + 10, top + 16, v->vfo ? "VFO" : v->ch.name,
++		CU_TAN, CU_LEFT, inner - sw - 8);
 +	cu_text_px(30, cx, top + 42, reason, CU_TAN, CU_CENTER, inner);
 +	cu_bubble(left, warning, width, bottom - warning, 10, CU_BOX);
 +	int cy = warning + (bottom - warning) / 2;
@@ -36,18 +45,23 @@ diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
 +	cu_bottom(s, deny_action(v), true);
 +	ui_draw_banner(s);
 +	return true;
++#else
++	(void)v;
++	(void)s;
++	return false;
++#endif
 +}
 +
  #if CONFIG_DUAL_WATCH
  static void cu_dual_pane(const ui_state_t *s, int i, int y, int ph)
  {
-@@ -675,3 +709,5 @@
+@@ -675,3 +723,5 @@
  static __attribute__((noinline)) bool cu_home_dual(const radio_view_t *v, const ui_state_t *s)
  {
 +	if (cu_tx_denied(v, s))
 +		return true;
  	if (s->home_compact_dual || s->large_text || s->entry || s->scanning ||
-@@ -980,3 +1016,5 @@
+@@ -980,3 +1030,5 @@
  static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_state_t *s)
  {
 +	if (cu_tx_denied(v, s))
