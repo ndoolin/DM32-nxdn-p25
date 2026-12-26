@@ -22,53 +22,67 @@ class SignalToolsDefaultsTest(unittest.TestCase):
             build_current.main()
         return set(run.call_args.args)
 
-    def test_signal_tools_is_a_separate_dm32_image(self):
-        for args in ((), ("--p25-phase2",), ("--tetra",), ("--tetra", "--tetra-board", "dm1801pro"),
-                     ("--modem-free",), ("--signal-tools", "--with", "satellite")):
-            signal = "--modem-free" in args or "--signal-tools" in args
-            tetra = "--tetra" in args
+    def test_supported_profiles_keep_signal_tools_deferred(self):
+        # The December integration deliberately does not activate the original
+        # upstream Signal Tools image. The existing profiles must stay separate.
+        profiles = (
+            ((), "current", "dm32", "", False, True),
+            (("--p25-phase2",), "p25-phase2", "dm32", "-p25p2", False, False),
+            (("--tetra",), "tetra", "dm32", "-tetra", True, False),
+            (("--tetra", "--tetra-board", "dm1801pro"),
+             "tetra-dm1801pro", "dm1801pro", "-tetra", True, False),
+            (("--extended-fm",), "current", "dm32", "-xfm", False, False),
+            (("--extended-tx",), "current", "dm32", "-xtx", False, False),
+        )
+        enabled_overlays = (
+            "fm-save-ysf-zone.patch", "capplus-registration.patch",
+            "dual-meter-fm-afc.patch", "nxdn-voice-led.patch", "home-rx-talk.patch",
+            "auto-receive-jobs.patch", "satellite-dual-warning.patch",
+            "dtmf-rollover.patch", "caller-startup.patch", "zone-bulk.patch",
+            "zone-bulk-lang.patch",
+        )
+        for args, tree, board, suffix, tetra, standard in profiles:
             with self.subTest(args=args), patch("sys.argv", ["build_current.py", *args]), \
-                    patch.object(build_current, "check_monitor_cw"), patch.object(build_current, "prepare") as prepare, \
-                    patch.object(build_current, "out", side_effect=["12345678", "123", "DMR=y"] if signal
-                                 else ["12345678", "123"]) as out, \
+                    patch.object(build_current, "check_monitor_cw"), \
+                    patch.object(build_current, "prepare") as prepare, \
+                    patch.object(build_current, "out", side_effect=["12345678", "123"]), \
                     patch.object(build_current, "run") as run, patch.object(Path, "write_text") as write:
                 build_current.main()
                 calls = [c.args for c in run.call_args_list]
                 cmd = calls[-1]
                 self.assertEqual(cmd[0], "make")
+                self.assertIn("BOARD=" + board, cmd)
+                self.assertIn("GITVERSION=12345678" + suffix, cmd)
+                self.assertEqual(prepare.call_args.args[0].name, tree)
+                self.assertIn("CONFIG_HOTSPOT=n", cmd)
                 self.assertEqual("CONFIG_TETRA=y" in cmd, tetra)
-                self.assertEqual("CONFIG_HOTSPOT=n" in cmd, signal)
-                self.assertEqual("CONFIG_NET_PPP=n" in cmd, signal or tetra)
-                self.assertEqual("CONFIG_DMR_IP_GATEWAY=n" in cmd, signal or tetra)
-                self.assertEqual("GITVERSION=12345678-sig" in cmd, signal)
-                self.assertEqual("GITVERSION=12345678-tetra" in cmd, tetra)
-                self.assertEqual(any("integrate_signal_tools.py" in str(c) for c in calls), signal)
-                self.assertEqual(any("signal-tools-imet.patch" in str(c) for c in calls), signal)
+                self.assertEqual("CONFIG_NET_PPP=n" in cmd, tetra)
+                self.assertEqual("CONFIG_DMR_IP_GATEWAY=n" in cmd, tetra)
+                self.assertEqual(prepare.call_args.kwargs["data_rx"], "--p25-phase2" in args)
+                self.assertIn("CONFIG_UI_KAWAII=" + ("n" if board == "dm1801pro" else "y"), cmd)
+                self.assertFalse(any("integrate_signal_tools.py" in str(c) for c in calls))
+                self.assertFalse(any("signal-tools-imet.patch" in str(c) for c in calls))
                 self.assertEqual(any("tetra-channels.patch" in str(c) for c in calls), tetra)
-                if signal:
-                    self.assertEqual(prepare.call_args.args[0].name, "current-modem-free")
-                    self.assertTrue({"CONFIG_M17=y", "CONFIG_DSTAR=y", "CONFIG_SATELLITE_TLE=y",
-                                     "CONFIG_CW=y", "CONFIG_MONITOR_SCAN=y", "RFOUNDRY_PRESET=custom"} <= set(cmd))
-                    self.assertEqual(out.call_args.args, ("make", "-s", *cmd[2:-2], "print-config"))
-                    write.assert_called_once_with("DMR=y\n")
-                else:
-                    write.assert_not_called()
+                for overlay in enabled_overlays:
+                    self.assertEqual(any(overlay in str(c) for c in calls), standard, overlay)
+                write.assert_not_called()
 
-    def test_signal_tools_refuses_other_profiles_before_tree_reset(self):
-        cases = [("--tetra",), ("--tetra", "--tetra-board", "dm1801pro"), ("--p25-phase2",),
-                 ("--extended-fm",), ("--extended-tx",), ("--bench-tx-1p25m",), ("--dstar-tx-gmsk",),
-                 ("--extension", "saver"), ("--without", "cw"), ("--no-dstar",), ("--no-m17",),
-                 ("--no-mdc1200",), ("--variant", "multimode")]
-        cases.extend(("--tree", str(build_current.ROOT / "build" / name))
-                     for name in ("tetra", "tetra-dm1801pro", "current", "p25-phase2"))
-        for args in cases:
-            with self.subTest(args=args), patch("sys.argv", ["build_current.py", "--signal-tools", *args]), \
-                    patch.object(build_current, "prepare") as prepare, patch.object(build_current, "run") as run, \
-                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as result:
-                build_current.main()
-            self.assertEqual(result.exception.code, 2)
-            prepare.assert_not_called()
-            run.assert_not_called()
+    def test_deferred_signal_tools_options_are_rejected_before_tree_reset(self):
+        for option in ("--signal-tools", "--modem-free"):
+            for args in ((), ("--tetra",), ("--p25-phase2",), ("--with", "satellite")):
+                with self.subTest(option=option, args=args), \
+                        patch("sys.argv", ["build_current.py", option, *args]), \
+                        patch.object(build_current, "check_monitor_cw") as check, \
+                        patch.object(build_current, "prepare") as prepare, \
+                        patch.object(build_current, "run") as run, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                        self.assertRaises(SystemExit) as result:
+                    build_current.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("unrecognized arguments: " + option, stderr.getvalue())
+                check.assert_not_called()
+                prepare.assert_not_called()
+                run.assert_not_called()
 
     def test_extensions_preserve_the_default_mode_selection(self):
         defaults = self.command()
