@@ -910,6 +910,16 @@ def main():
 	# transmit set-up it changes)
 	if args.tetra_board == 'dm32':
 		run('git', 'apply', '--binary', PATCH_DIR / 'voice-mic-agc-series.patch', cwd=tree)
+	# Original upstream Dec 25: these overlays also apply after the fork's Link/UI series.
+	# Keep dedicated Phase 2/TETRA/extended profiles on their existing paths until refitted.
+	if not (args.tetra or args.p25_phase2 or args.extended_fm or args.extended_tx):
+		for patch in ('fm-save-ysf-zone.patch', 'capplus-registration.patch',
+		              'dual-meter-fm-afc.patch', 'nxdn-voice-led.patch', 'home-rx-talk.patch',
+		              'auto-receive-jobs.patch', 'satellite-dual-warning.patch',
+		              'dtmf-rollover.patch', 'caller-startup.patch', 'zone-bulk.patch'):
+			run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
+		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
+		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'zone-bulk-lang.patch', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()
