@@ -17,7 +17,7 @@ on:
     branches: [main]
     paths-ignore: [".github/workflows/dm32-languages.yml"]
   pull_request:
-    branches: [main]
+    branches: [main, research/network-link]
   workflow_dispatch:
     inputs:
       version:
@@ -81,6 +81,14 @@ jobs:
       - name: Build firmware
         run: python3 tools/build_current.py --jobs 4
 
+      - name: Check linked C-SKY division routines and integer coordinate conversion
+        run: |
+          set -eu
+          elf=$(find build/current/build -name 'rfoundry_dm32*.elf' -print -quit)
+          test -n "$elf"
+          python3 build/current/tests/host/div64Sim.py "$elf" --cross "$GITHUB_WORKSPACE/toolchain/bin/csky-elf-"
+          make -C build/current/tests/host run-utm
+
       # Without the MMDVM hotspot, as the release image: the hotspot goes first when flash is short (the owner's rule)
       - name: Build D-STAR with transmit EQ disabled
         run: |
@@ -101,7 +109,7 @@ jobs:
             ambeVoiceRxTrimTest p25CodeplugTest satelliteStoreTest satelliteChannelsTest satelliteOrbitTest satelliteServiceTest
             mmdvmTest codeplugEditTest codeplugEditTestDstar codeplugTagTest settingsTest uiFlowTest uiFlowTestReplay uiFlowTestDstar
             uiFlowTestM17 netCfgTest ysfGpsTest p25TestNoGps p25TestNoAlias radioCoreTestP25 radioCoreTestP25NoGps radioCoreTestP25NoAlias uiFlowTestNxdnScrambler
-            radioKeysTest"
+            radioKeysTest zoneEditTest"
           make -C "$T" -j4 $tests cpsSim rptListTest
           for t in $tests; do
             (cd "$T" && ./"$t")
@@ -228,7 +236,8 @@ jobs:
           print("Manifest features verified: M17=y MDC1200=y DSTAR=y UI_KAWAII=y UI_BUBBLES=y NET_HTTP=n SFR=n HOTSPOT=n SATELLITE_TLE=n AIR_RAW=n BCAST_FM=y")
           PY
           # The preset and mode-combination images: on main and its pull requests as before, by hand only when asked
-          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$INPUT_PRESETS" != true ]; then
+          if { [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$INPUT_PRESETS" != true ]; } ||
+             { [ "$GITHUB_EVENT_NAME" = pull_request ] && [ "$GITHUB_BASE_REF" = research/network-link ]; }; then
             ls -l dist
             cat dist/SHA256SUMS
             echo "version=$VERSION" >> "$GITHUB_OUTPUT"

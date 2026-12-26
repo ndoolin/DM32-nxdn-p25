@@ -4,6 +4,7 @@
 """Check the release entry points that previously omitted the two signal tools."""
 import contextlib
 import io
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -20,6 +21,68 @@ class SignalToolsDefaultsTest(unittest.TestCase):
                 patch.object(build_current, "run") as run:
             build_current.main()
         return set(run.call_args.args)
+
+    def test_supported_profiles_keep_signal_tools_deferred(self):
+        # The December integration deliberately does not activate the original
+        # upstream Signal Tools image. The existing profiles must stay separate.
+        profiles = (
+            ((), "current", "dm32", "", False, True),
+            (("--p25-phase2",), "p25-phase2", "dm32", "-p25p2", False, False),
+            (("--tetra",), "tetra", "dm32", "-tetra", True, False),
+            (("--tetra", "--tetra-board", "dm1801pro"),
+             "tetra-dm1801pro", "dm1801pro", "-tetra", True, False),
+            (("--extended-fm",), "current", "dm32", "-xfm", False, False),
+            (("--extended-tx",), "current", "dm32", "-xtx", False, False),
+        )
+        enabled_overlays = (
+            "fm-save-ysf-zone.patch", "capplus-registration.patch",
+            "dual-meter-fm-afc.patch", "nxdn-voice-led.patch", "home-rx-talk.patch",
+            "auto-receive-jobs.patch", "satellite-dual-warning.patch",
+            "dtmf-rollover.patch", "caller-startup.patch", "zone-bulk.patch",
+            "zone-bulk-lang.patch",
+        )
+        for args, tree, board, suffix, tetra, standard in profiles:
+            with self.subTest(args=args), patch("sys.argv", ["build_current.py", *args]), \
+                    patch.object(build_current, "check_monitor_cw"), \
+                    patch.object(build_current, "prepare") as prepare, \
+                    patch.object(build_current, "out", side_effect=["12345678", "123"]), \
+                    patch.object(build_current, "run") as run, patch.object(Path, "write_text") as write:
+                build_current.main()
+                calls = [c.args for c in run.call_args_list]
+                cmd = calls[-1]
+                self.assertEqual(cmd[0], "make")
+                self.assertIn("BOARD=" + board, cmd)
+                self.assertIn("GITVERSION=12345678" + suffix, cmd)
+                self.assertEqual(prepare.call_args.args[0].name, tree)
+                self.assertIn("CONFIG_HOTSPOT=n", cmd)
+                self.assertEqual("CONFIG_TETRA=y" in cmd, tetra)
+                self.assertEqual("CONFIG_NET_PPP=n" in cmd, tetra)
+                self.assertEqual("CONFIG_DMR_IP_GATEWAY=n" in cmd, tetra)
+                self.assertEqual(prepare.call_args.kwargs["data_rx"], "--p25-phase2" in args)
+                self.assertIn("CONFIG_UI_KAWAII=" + ("n" if board == "dm1801pro" else "y"), cmd)
+                self.assertFalse(any("integrate_signal_tools.py" in str(c) for c in calls))
+                self.assertFalse(any("signal-tools-imet.patch" in str(c) for c in calls))
+                self.assertEqual(any("tetra-channels.patch" in str(c) for c in calls), tetra)
+                for overlay in enabled_overlays:
+                    self.assertEqual(any(overlay in str(c) for c in calls), standard, overlay)
+                write.assert_not_called()
+
+    def test_deferred_signal_tools_options_are_rejected_before_tree_reset(self):
+        for option in ("--signal-tools", "--modem-free"):
+            for args in ((), ("--tetra",), ("--p25-phase2",), ("--with", "satellite")):
+                with self.subTest(option=option, args=args), \
+                        patch("sys.argv", ["build_current.py", option, *args]), \
+                        patch.object(build_current, "check_monitor_cw") as check, \
+                        patch.object(build_current, "prepare") as prepare, \
+                        patch.object(build_current, "run") as run, \
+                        contextlib.redirect_stderr(io.StringIO()) as stderr, \
+                        self.assertRaises(SystemExit) as result:
+                    build_current.main()
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("unrecognized arguments: " + option, stderr.getvalue())
+                check.assert_not_called()
+                prepare.assert_not_called()
+                run.assert_not_called()
 
     def test_extensions_preserve_the_default_mode_selection(self):
         defaults = self.command()
