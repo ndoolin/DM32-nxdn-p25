@@ -650,6 +650,10 @@ def apply_branch_series(tree, dstar=True):
 	for name in ('ui-consistency-common.patch', 'ui-consistency-m17.patch', 'ui-consistency-ysf.patch',
 	             'ui-consistency-fixes.patch', 'net-write-full-bank.patch'):
 		run('git', 'apply', '--binary', PATCH_DIR / name, cwd=tree)
+	# The YSF radio ID made as RadioFoundry makes it (its ysf_id.c, MIT) and sent as a Yaesu portable sends it
+	# (recorded on the air): a call to everyone is a Radio-ID call, "*****" and the ID as its destination, the ID in
+	# Remarks 4; Settings > About and the debug link show it
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-radio-id.patch', cwd=tree)
 
 
 def main():
@@ -920,6 +924,8 @@ def main():
 			run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
 		run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / 'zone-bulk-lang.patch', cwd=tree)
+		# Dec 31 compatible original fixes, refitted to our existing UI and Link.
+		run('git', 'apply', '--binary', PATCH_DIR / 'dec31-compatible-series.patch', cwd=tree)
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
 	git_time = out('git', 'log', '-1', '--format=%ct', 'HEAD', cwd=ROOT)
 	p25_phase2_options = ()

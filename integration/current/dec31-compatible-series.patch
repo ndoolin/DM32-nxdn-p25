@@ -1,0 +1,1743 @@
+diff --git a/core/codeplug/codeplug.c b/core/codeplug/codeplug.c
+index 262f2e3..d3cbe91 100644
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Codeplug: an open-firmware codeplug in the board's data flash (docs/spec/open-firmware-cps.md 7,
+ // docs/spec/hardware-dm1701.md 13.2), or a small built-in set of simplex FM channels when there is none.
+ // Records are read from flash on demand; RAM holds only an in-use bitmap of the channels and the used zone slots.
+@@ -139,6 +140,7 @@ _Static_assert(CH_BANKS <= 8u, "banks_unread");
+ static uint16_t channel_max;		// highest used channel number
+ static uint8_t zone_slot[ZONE_SLOTS];
+ static uint8_t zone_count;
++static bool zones_unread;	// deleting a channel requires the entire zone index
+ static uint8_t zone_channels;		// 80 or 16
+ static uint16_t zone_written;		// the index codeplug_set_zone wrote last
+ static uint16_t zone_record;		// 0xB0 or 0x30
+@@ -552,6 +554,7 @@ bool codeplug_scan_zone_set(int16_t index, bool on)
+ 
+ static void index_zones(void)
+ {
++	zones_unread = true;
+ 	uint8_t layout, bits[(ZONE_SLOTS + 7u) / 8u];
+ 	zone_count = 0;
+ 	memset(zone_priority, 0, sizeof zone_priority);
+@@ -564,6 +567,7 @@ static void index_zones(void)
+ 	if (!flash_read(ZONE_LAYOUT, &layout, 1) || !flash_read(ZONE_BITMAP, bits, sizeof(bits))) {
+ 		return;
+ 	}
++	zones_unread = false;
+ 	codeplug_kv_cursor_t cursor;
+ 	uint16_t key;
+ 	uint8_t value[2];
+@@ -580,7 +584,9 @@ static void index_zones(void)
+ 			continue;
+ 		}
+ 		uint8_t first;
+-		if (flash_read(ZONE_DATA + slot * zone_record, &first, 1) && first != 0x00 && first != 0xFF) {
++		if (!flash_read(ZONE_DATA + slot * zone_record, &first, 1)) {
++			zones_unread = true;
++		} else if (first != 0x00 && first != 0xFF) {
+ 			zone_slot[zone_count++] = (uint8_t)slot;
+ 		}
+ 	}
+@@ -1214,6 +1220,7 @@ static bool materialize(void)
+ 	channel_max = 0;
+ 	zone_count = 0;
+ 	zone_channels = 80;
++	zones_unread = false;
+ 	zone_record = ZONE_RECORD_80;
+ 	source = CODEPLUG_OPENFW;
+ 	for (uint16_t n = 1; n <= builtin_count && ok; n++) {
+@@ -1388,13 +1395,49 @@ bool codeplug_base_copy(uint16_t from, uint16_t to)
+ 	return ok;
+ }
+ 
++// Remove stored references before freeing a channel number so reusing it cannot resurrect old zone memberships.
++static bool remove_zone_channel(uint16_t number)
++{
++	uint8_t members[2u * CODEPLUG_ZONE_MAX];
++	uint32_t bytes = 2u * zone_channels;
++	for (uint8_t i = 0; i < zone_count; i++) {
++		uint8_t slot = zone_slot[i];
++		uint32_t addr = ZONE_DATA + slot * zone_record + ZONE_NAME_LEN;
++		if (!flash_read(addr, members, bytes))
++			return false;
++		uint32_t in = 0, out = 0;
++		for (; in < bytes && le16(members + in) != 0; in += 2u) {
++			uint16_t member = le16(members + in);
++			if (member != number) {
++				put16(members + out, member);
++				out += 2u;
++			}
++		}
++		if (out != in) {
++			memset(members + out, 0, bytes - out);
++			if (!flash_write(addr, members, bytes))
++				return false;
++			serial++;
++		}
++		if (zone_priority[slot] == number) {
++			if (!codeplug_kv_remove(CODEPLUG_KEY_ZONE_PRIORITY + slot))
++				return false;
++			zone_priority[slot] = 0;
++			serial++;
++		}
++	}
++	return true;
++}
++
+ bool codeplug_delete_channel(uint16_t number)
+ {
+ 	if (number < 1 || number > CH_MAX) {
+ 		return false;
+ 	}
+ 	storage_lock();
+-	bool ok = materialize() && bank_known(number);
++	bool ok = materialize() && bank_known(number) && !zones_unread;
++	if (ok)
++		ok = remove_zone_channel(number) && codeplug_tag_remove(number);
+ 	if (ok && is_used(number)) {
+ 		set_used(number, false);
+ 		ok = write_bitmap(number);
+@@ -1412,8 +1455,7 @@ bool codeplug_delete_channel(uint16_t number)
+ 		net_bind_deleted(number);	// and its network: the next channel here is on none
+ 	}
+ #endif
+-	// Its tag goes too: a channel written at this number later is a new one. Nothing is written when there is none
+-	return ok && codeplug_tag_remove(number);
++	return ok;
+ }
+ 
+ static bool write_zone_bitmap(uint8_t slot, bool on)
+diff --git a/core/input/keyassign.c b/core/input/keyassign.c
+index ecc5681..76b4498 100644
+--- a/core/input/keyassign.c
++++ b/core/input/keyassign.c
+@@ -36,11 +36,14 @@ static const uint8_t fn_action[KEYFN_COUNT] = {
+ #if CONFIG_DMR_NETWORKS
+ 	[KEYFN_LINK] = ACT_LINK, [KEYFN_TIMESLOT] = ACT_TIMESLOT,
+ #endif
++#if CONFIG_APRS_RX
++	[KEYFN_APRS_HEARD] = ACT_APRS_HEARD,
++#endif
+ };
+ 
+ bool keyassign_allowed(uint8_t fn, bool hold)
+ {
+-	if (fn >= KEYFN_COUNT) {
++	if (fn >= KEYFN_COUNT || (!CONFIG_APRS_RX && fn == KEYFN_APRS_HEARD)) {
+ 		return false;
+ 	}
+ 	if (fn == KEYFN_MONITOR_LATCH || fn == KEYFN_HEAR_ALL) {
+diff --git a/core/input/keyassign.h b/core/input/keyassign.h
+index da44795..c4401b0 100644
+--- a/core/input/keyassign.h
++++ b/core/input/keyassign.h
+@@ -56,6 +56,7 @@ typedef enum {
+ 	KEYFN_BCAST_FM,		// temporary broadcast FM receiver
+ 	KEYFN_LINK,		// the node behind the channel: Link (a network, D-STAR), Wires-X or the M17 gateway, as the mode has it
+ 	KEYFN_TIMESLOT,		// DMR: the other timeslot, for now
++	KEYFN_APRS_HEARD,	// 29: stations heard on receive; preserve Link and timeslot slots
+ 	KEYFN_COUNT
+ } keyfn_t;
+ 
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 70e8752..fd95f6e 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -6616,8 +6616,11 @@ static void scan_service(radio_sm_t *sm, const radio_status_t *st, uint32_t now_
+ 	bool active, sync = false, rejected = false;
+ #if CONFIG_BCAST_FM
+ 	if (sm->view.bcast && sc->kind == SCAN_VFO) {
+-		if (!sm->view.bcast_fault && sm->view.bcast_khz == 0 &&
+-		    now_ms - sc->tuned_ms < RADIO_BCAST_SCAN_TUNE_MS)
++		// The tuner can report the new channel before its RSSI has settled.
++		// Accept a station immediately, but sample again before skipping a quiet first read.
++		uint32_t age = now_ms - sc->tuned_ms;
++		if (sc->phase == SCAN_PH_LISTEN && !sm->view.bcast_fault &&
++		    ((!sm->view.bcast_khz && age < RADIO_BCAST_SCAN_TUNE_MS) || (!carrier && age < 100u)))
+ 			return;
+ 		active = carrier;
+ 	} else
+@@ -14357,6 +14360,10 @@ void radio_sm_poll(radio_sm_t *sm, uint32_t now_ms)
+ 	uint8_t threshold = radio_sm_squelch_open_below(sq);
+ 	unsigned open_below = threshold + fm_squelch_open_margin(sm, sq);
+ 	unsigned close_below = threshold + RADIO_SQL_HYST_DB;
++	// A board's level-1 opening margin can consume the entire hysteresis.
++	// Leave one noise count between opening and closing without moving the opening point.
++	if (sq == 1 && close_below <= open_below)
++		close_below = open_below + 1u;
+ 	bool listening = bcast_listening(sm);
+ 	bool opens = (listening || (sm->view.tone_ok && (sq == 0 || st.noise < open_below))) && !dual_peeking(sm) &&
+ 		     !parked(&sm->view.ch) && !sm->view.am_unavailable;
+diff --git a/core/ui/custom_ui.inc b/core/ui/custom_ui.inc
+index cff5bcb..c5e7c92 100644
+--- a/core/ui/custom_ui.inc
++++ b/core/ui/custom_ui.inc
+@@ -1207,8 +1207,13 @@ static __attribute__((noinline)) bool cu_home(const radio_view_t *v, const ui_st
+ 
+ // ---- lists: the menu and every submenu ---------------------------------------------------------------------
+ 
+-#if CONFIG_UI_BUBBLE_FONT
+ #define CU_LIST_TOP	(CU_BODY_Y + 17)	// below the title
++static int cu_list_bottom(void)
++{
++	return gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP;
++}
++
++#if CONFIG_UI_BUBBLE_FONT
+ #define CU_HEADER_H	26	// a list's header line (the Find query), an outlined pill
+ #define CU_BODY_LINE	17	// a body line in the smallest face
+ 
+@@ -1217,11 +1222,6 @@ static int cu_wrap_width(const char *s)
+ 	return cu_sw(&cu_saira[0], s);
+ }
+ 
+-static int cu_list_bottom(void)
+-{
+-	return gfx_height() - CU_BAR_H - CU_STRIP_Y - CU_GAP;
+-}
+-
+ // Where a list's body card may end: half the room below y (a message keeps its replies in view), all of it without rows
+ static int cu_body_end(const ui_list_t *l, int y)
+ {
+@@ -1284,16 +1284,37 @@ static int cu_list_body_fits(const ui_list_t *l)
+ 	return all;
+ }
+ 
++#else
++static int cu_wrap_width(const char *s)
++{
++	return gfx_text_width(ui_layout.small, s);
++}
++
++// Compact font keeps the themed cards for plain menus; retain the existing body and search rendering.
++static int cu_list_rows(const ui_list_t *l)
++{
++	if (!custom_ui_enabled() || gfx_width() < 200 || gfx_height() < 300 || l->body != NULL || l->header != NULL)
++		return 0;
++	int rows = (cu_list_bottom() - CU_LIST_TOP + CU_GAP) / (45 + CU_GAP);
++	return rows < 1 ? 1 : rows;
++}
++#endif
++
+ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
+ {
+ 	cu_pal();
+ 	if (gfx_width() < 200 || gfx_height() < 300)
+ 		return false;
++#if !CONFIG_UI_BUBBLE_FONT
++	if (!cu_list_rows(l))
++		return false;
++#endif
+ 	const ui_layout_t *L = &ui_layout;
+ 	int w = gfx_width();
+ 	int top = CU_LIST_TOP, bot = cu_list_bottom();
+ 	gfx_clear(CU_BG);
+ 	cu_strip(v, s, v->state, NULL);
++#if CONFIG_UI_BUBBLE_FONT
+ 	// A header (the Find query) in an outlined pill, a body in a card; the rows below them are a size smaller
+ 	if (l->header != NULL) {
+ 		cu_bubble_outline(CU_STRIP_X_PAD, top, w - 2 * CU_STRIP_X_PAD, CU_HEADER_H, 9, 2, CU_LINE, CU_BG);
+@@ -1303,6 +1324,9 @@ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_st
+ 	bool all, small = l->header != NULL || l->body != NULL;
+ 	if (l->body != NULL)
+ 		top = cu_body(l->body, top, cu_body_end(l, top), true, &all) + CU_GAP;
++#else
++	bool small = false;
++#endif
+ 	int rowh = small ? 32 : 45, step = rowh + CU_GAP;
+ 	int rows = (bot - top + CU_GAP) / step;
+ 	if (rows < 1)
+@@ -1393,7 +1417,6 @@ static __attribute__((noinline)) bool cu_list(const radio_view_t *v, const ui_st
+ 	ui_draw_banner(s);
+ 	return true;
+ }
+-#endif
+ 
+ // ---- Quick settings ---------------------------------------------------------------------------------------------
+ 
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 0791abb..7f21240 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ #
+ # The radio's strings in Español (es; docs/dev/translating.md). Kept in step with the source by
+ # tools/i18n.py --sync: translate the empty msgstr lines; an empty one shows the English.
+@@ -162,6 +163,11 @@ msgctxt "HOTSPOT_BANNER_OK_STOPS"
+ msgid "OK stops it"
+ msgstr "OK lo detiene"
+ 
++#: core/ui/ui_app.c
++msgctxt "CHAN_DELETE_DONE"
++msgid "Channel deleted"
++msgstr "Canal borrado"
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1197,6 +1203,16 @@ msgctxt "APRS_LABEL_COMMENT"
+ msgid "Comment"
+ msgstr "Comentario"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_BEACON_FORMAT"
++msgid "{Beacon format|Format}"
++msgstr "{Formato de baliza|Formato}"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_DMR_PROTOCOL"
++msgid "{DMR protocol|DMR mode}"
++msgstr "{Protocolo DMR|Modo DMR}"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_LABEL_NMEA_ON_USB"
+ msgid "NMEA on USB"
+@@ -1212,6 +1228,16 @@ msgctxt "APRS_VALUE_AS_CHANNEL"
+ msgid "As channel"
+ msgstr "Como canal"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_BASE91"
++msgid "Base-91"
++msgstr "Base-91"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_UNCOMPRESSED"
++msgid "Uncompressed"
++msgstr "Sin comprimir"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_TOAST_SENDING_POSITION"
+ msgid "Sending position"
+@@ -3292,21 +3318,46 @@ msgctxt "CHAN_TOAST_ZONES_USE_QDMR"
+ msgid "Zones: change them with qdmr for now"
+ msgstr "Zonas: por ahora cámbialas con qdmr"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "CHAN_EMPTY_CHANNEL"
+-msgid "Empty channel"
+-msgstr "Canal vacío"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHANGE_HOLD_OK_SAVE"
+ msgid "{OK change  hold OK save  Back|OK change  hold OK save}"
+ msgstr "{OK cambiar  mant OK guardar  Atrás|OK cambiar  mant OK guardar}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_HINT_EDIT_DELETE"
++msgid "{OK change  hold OK save  # delete|OK change  # delete}"
++msgstr "{OK cambiar  mant OK guardar  # borrar|OK cambiar  # borrar}"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_EMPTY_CHANNEL"
++msgid "Empty channel"
++msgstr "Canal vacío"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_HINT_TUNE"
+ msgid "OK tunes to it  Back"
+ msgstr "OK ir  Atrás"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_CANCEL"
++msgid "Cancel"
++msgstr "Cancelar"
++
++#: core/ui/ui_menus.c
++msgctxt "ZONE_ROW_CONFIRM_DELETE"
++msgid "Yes, delete"
++msgstr "Sí, borrar"
++
++#: core/ui/ui_menus.c core/ui/ui_svc_storage.c
++msgctxt "CHAN_DELETE_FAILED"
++msgid "Couldn't delete channel"
++msgstr "Error al borrar canal"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_ASK"
++msgid "Delete from all zones?"
++msgstr "¿Borrar de cada zona?"
++
+ #: core/ui/ui_menus.c
+ msgctxt "DISCARD_ROW_KEEP_EDITING"
+ msgid "No, keep editing"
+@@ -3567,11 +3618,6 @@ msgctxt "ZONE_ROW_KEEP"
+ msgid "No, keep it"
+ msgstr "No, conservar"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_ROW_CONFIRM_DELETE"
+-msgid "Yes, delete"
+-msgstr "Sí, borrar"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_DELETED"
+ msgid "Deleted "
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index f62f822..cd03640 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ #
+ # The radio's strings in Français (fr; docs/dev/translating.md). Kept in step with the source by
+ # tools/i18n.py --sync: translate the empty msgstr lines; an empty one shows the English.
+@@ -162,6 +163,11 @@ msgctxt "HOTSPOT_BANNER_OK_STOPS"
+ msgid "OK stops it"
+ msgstr "OK pour arrêter"
+ 
++#: core/ui/ui_app.c
++msgctxt "CHAN_DELETE_DONE"
++msgid "Channel deleted"
++msgstr "Canal supprimé"
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1197,6 +1203,16 @@ msgctxt "APRS_LABEL_COMMENT"
+ msgid "Comment"
+ msgstr "Commentaire"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_BEACON_FORMAT"
++msgid "{Beacon format|Format}"
++msgstr "{Format de balise|Format}"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_DMR_PROTOCOL"
++msgid "{DMR protocol|DMR mode}"
++msgstr "{Protocole DMR|Mode DMR}"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_LABEL_NMEA_ON_USB"
+ msgid "NMEA on USB"
+@@ -1212,6 +1228,16 @@ msgctxt "APRS_VALUE_AS_CHANNEL"
+ msgid "As channel"
+ msgstr "Selon canal"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_BASE91"
++msgid "Base-91"
++msgstr "Base-91"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_UNCOMPRESSED"
++msgid "Uncompressed"
++msgstr "Non compressé"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_TOAST_SENDING_POSITION"
+ msgid "Sending position"
+@@ -3292,21 +3318,46 @@ msgctxt "CHAN_TOAST_ZONES_USE_QDMR"
+ msgid "Zones: change them with qdmr for now"
+ msgstr "Zones: modif via qdmr"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "CHAN_EMPTY_CHANNEL"
+-msgid "Empty channel"
+-msgstr "Canal vide"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHANGE_HOLD_OK_SAVE"
+ msgid "{OK change  hold OK save  Back|OK change  hold OK save}"
+ msgstr "{OK modif mtnOK sauv|OK modif mtnOK sauv}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_HINT_EDIT_DELETE"
++msgid "{OK change  hold OK save  # delete|OK change  # delete}"
++msgstr "{OK modifier  OK long sauver  # effacer|OK modifier  # effacer}"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_EMPTY_CHANNEL"
++msgid "Empty channel"
++msgstr "Canal vide"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_HINT_TUNE"
+ msgid "OK tunes to it  Back"
+ msgstr "OK accorde  Retour"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_CANCEL"
++msgid "Cancel"
++msgstr "Annuler"
++
++#: core/ui/ui_menus.c
++msgctxt "ZONE_ROW_CONFIRM_DELETE"
++msgid "Yes, delete"
++msgstr "Oui, supprimer"
++
++#: core/ui/ui_menus.c core/ui/ui_svc_storage.c
++msgctxt "CHAN_DELETE_FAILED"
++msgid "Couldn't delete channel"
++msgstr "Échec de suppression"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_ASK"
++msgid "Delete from all zones?"
++msgstr "Retirer de toute zone ?"
++
+ #: core/ui/ui_menus.c
+ msgctxt "DISCARD_ROW_KEEP_EDITING"
+ msgid "No, keep editing"
+@@ -3567,11 +3618,6 @@ msgctxt "ZONE_ROW_KEEP"
+ msgid "No, keep it"
+ msgstr "Non, le conserver"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_ROW_CONFIRM_DELETE"
+-msgid "Yes, delete"
+-msgstr "Oui, supprimer"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_DELETED"
+ msgid "Deleted "
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 44708b7..bb5a559 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ #
+ # The radio's strings in Italiano (it; docs/dev/translating.md). Kept in step with the source by
+ # tools/i18n.py --sync: translate the empty msgstr lines; an empty one shows the English.
+@@ -162,6 +163,11 @@ msgctxt "HOTSPOT_BANNER_OK_STOPS"
+ msgid "OK stops it"
+ msgstr "OK lo ferma"
+ 
++#: core/ui/ui_app.c
++msgctxt "CHAN_DELETE_DONE"
++msgid "Channel deleted"
++msgstr "Canale eliminato"
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1197,6 +1203,16 @@ msgctxt "APRS_LABEL_COMMENT"
+ msgid "Comment"
+ msgstr "Commento"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_BEACON_FORMAT"
++msgid "{Beacon format|Format}"
++msgstr "{Formato beacon|Formato}"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_DMR_PROTOCOL"
++msgid "{DMR protocol|DMR mode}"
++msgstr "{Protocollo DMR|Modo DMR}"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_LABEL_NMEA_ON_USB"
+ msgid "NMEA on USB"
+@@ -1212,6 +1228,16 @@ msgctxt "APRS_VALUE_AS_CHANNEL"
+ msgid "As channel"
+ msgstr "Come canale"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_BASE91"
++msgid "Base-91"
++msgstr "Base-91"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_UNCOMPRESSED"
++msgid "Uncompressed"
++msgstr "Non compresso"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_TOAST_SENDING_POSITION"
+ msgid "Sending position"
+@@ -3292,21 +3318,46 @@ msgctxt "CHAN_TOAST_ZONES_USE_QDMR"
+ msgid "Zones: change them with qdmr for now"
+ msgstr "Zone: per ora cambiale con qdmr"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "CHAN_EMPTY_CHANNEL"
+-msgid "Empty channel"
+-msgstr "Canale vuoto"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHANGE_HOLD_OK_SAVE"
+ msgid "{OK change  hold OK save  Back|OK change  hold OK save}"
+ msgstr "{OK cambia  tieni OK salva  Indietro|OK cambia  tieni OK salva}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_HINT_EDIT_DELETE"
++msgid "{OK change  hold OK save  # delete|OK change  # delete}"
++msgstr "{OK modifica  tieni OK salva  # elimina|OK modifica  # elimina}"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_EMPTY_CHANNEL"
++msgid "Empty channel"
++msgstr "Canale vuoto"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_HINT_TUNE"
+ msgid "OK tunes to it  Back"
+ msgstr "OK vai al canale  Indietro"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_CANCEL"
++msgid "Cancel"
++msgstr "Annulla"
++
++#: core/ui/ui_menus.c
++msgctxt "ZONE_ROW_CONFIRM_DELETE"
++msgid "Yes, delete"
++msgstr "Sì, elimina"
++
++#: core/ui/ui_menus.c core/ui/ui_svc_storage.c
++msgctxt "CHAN_DELETE_FAILED"
++msgid "Couldn't delete channel"
++msgstr "Eliminazione fallita"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_ASK"
++msgid "Delete from all zones?"
++msgstr "Elimina da ogni zona?"
++
+ #: core/ui/ui_menus.c
+ msgctxt "DISCARD_ROW_KEEP_EDITING"
+ msgid "No, keep editing"
+@@ -3567,11 +3618,6 @@ msgctxt "ZONE_ROW_KEEP"
+ msgid "No, keep it"
+ msgstr "No, tienila"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_ROW_CONFIRM_DELETE"
+-msgid "Yes, delete"
+-msgstr "Sì, elimina"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_DELETED"
+ msgid "Deleted "
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index 1542607..4009ea2 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: MIT
+ # Copyright (c) 2026 The RadioFoundry Authors
++# Copyright (c) 2026 lyra XE1POC (changes)
+ #
+ # The radio's strings in 中文 (zh; docs/dev/translating.md). Kept in step with the source by
+ # tools/i18n.py --sync: translate the empty msgstr lines; an empty one shows the English.
+@@ -164,6 +165,11 @@ msgctxt "HOTSPOT_BANNER_OK_STOPS"
+ msgid "OK stops it"
+ msgstr "OK 停止"
+ 
++#: core/ui/ui_app.c
++msgctxt "CHAN_DELETE_DONE"
++msgid "Channel deleted"
++msgstr "信道已删除"
++
+ #: core/ui/ui_app.c core/ui/ui_menus.c core/ui/ui_svc_zone.c
+ msgctxt "TOAST_SAVE_FAILED"
+ msgid "Couldn't save: try again"
+@@ -1199,6 +1205,16 @@ msgctxt "APRS_LABEL_COMMENT"
+ msgid "Comment"
+ msgstr ""
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_BEACON_FORMAT"
++msgid "{Beacon format|Format}"
++msgstr "{信标格式|格式}"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_DMR_PROTOCOL"
++msgid "{DMR protocol|DMR mode}"
++msgstr "{DMR 格式|DMR}"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_LABEL_NMEA_ON_USB"
+ msgid "NMEA on USB"
+@@ -1214,6 +1230,16 @@ msgctxt "APRS_VALUE_AS_CHANNEL"
+ msgid "As channel"
+ msgstr "按信道"
+ 
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_BASE91"
++msgid "Base-91"
++msgstr "Base-91"
++
++#: core/ui/ui_aprs.c
++msgctxt "APRS_FORMAT_UNCOMPRESSED"
++msgid "Uncompressed"
++msgstr "度分格式"
++
+ #: core/ui/ui_aprs.c
+ msgctxt "APRS_TOAST_SENDING_POSITION"
+ msgid "Sending position"
+@@ -3294,21 +3320,46 @@ msgctxt "CHAN_TOAST_ZONES_USE_QDMR"
+ msgid "Zones: change them with qdmr for now"
+ msgstr "区域：暂请用 qdmr 修改"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "CHAN_EMPTY_CHANNEL"
+-msgid "Empty channel"
+-msgstr "空信道"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHANGE_HOLD_OK_SAVE"
+ msgid "{OK change  hold OK save  Back|OK change  hold OK save}"
+ msgstr "{OK 改  长按 OK 保存  返回|OK 改  长按 OK 保存}"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_HINT_EDIT_DELETE"
++msgid "{OK change  hold OK save  # delete|OK change  # delete}"
++msgstr "{OK 修改  长按 OK 保存  # 删除|OK 修改  # 删除}"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_EMPTY_CHANNEL"
++msgid "Empty channel"
++msgstr "空信道"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_HINT_TUNE"
+ msgid "OK tunes to it  Back"
+ msgstr "OK 调到该频率  返回"
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_CANCEL"
++msgid "Cancel"
++msgstr "取消"
++
++#: core/ui/ui_menus.c
++msgctxt "ZONE_ROW_CONFIRM_DELETE"
++msgid "Yes, delete"
++msgstr "是，删除"
++
++#: core/ui/ui_menus.c core/ui/ui_svc_storage.c
++msgctxt "CHAN_DELETE_FAILED"
++msgid "Couldn't delete channel"
++msgstr "无法删除信道"
++
++#: core/ui/ui_menus.c
++msgctxt "CHAN_DELETE_ASK"
++msgid "Delete from all zones?"
++msgstr "从所有区域删除？"
++
+ #: core/ui/ui_menus.c
+ msgctxt "DISCARD_ROW_KEEP_EDITING"
+ msgid "No, keep editing"
+@@ -3569,11 +3620,6 @@ msgctxt "ZONE_ROW_KEEP"
+ msgid "No, keep it"
+ msgstr "否，保留"
+ 
+-#: core/ui/ui_menus.c
+-msgctxt "ZONE_ROW_CONFIRM_DELETE"
+-msgid "Yes, delete"
+-msgstr "是，删除"
+-
+ #: core/ui/ui_menus.c
+ msgctxt "ZONE_TOAST_DELETED"
+ msgid "Deleted "
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index 7cbafba..9017dd9 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -892,6 +892,10 @@ static void handle_event(const ui_event_t *ev)
+ 		banner(UI_BANNER_INFO, false, 0, TR(HOTSPOT_BANNER_STARTED_BY_HOST, "Hotspot started by host"),
+ 			TR(HOTSPOT_BANNER_OK_STOPS, "OK stops it"));
+ 		break;
++	case UI_EV_CHANNEL_DELETED:
++		// The normal codeplug serial check rebuilds the filtered list and clamps its focus.
++		ui_toast(TR(CHAN_DELETE_DONE, "Channel deleted"));
++		break;
+ 	case UI_EV_SAVE_FAILED: {
+ 		ui_toast(ev->why != TR_NONE ? tr(ev->why) : TR(TOAST_SAVE_FAILED, "Couldn't save: try again"));
+ 		ui_menus_save_failed();
+@@ -3630,7 +3634,7 @@ void ui_app_key(const input_event_t *ev)
+ #endif
+ 	if (ev->gesture == GESTURE_LONG && ev->value != 0 && !digital_monitor_mode(view->ch.mode) &&
+ 	    ev->action != ACT_MONITOR_TOGGLE && ev->action != ACT_SCAN_SKIP && ev->action != ACT_TALKAROUND &&
+-	    ev->action != ACT_BCAST_FM)
++	    ev->action != ACT_BCAST_FM && ev->action != ACT_APRS_HEARD)
+ 		return;
+ 	if (ev->action == ACT_PTT)
+ 		ptt_held = ev->gesture == GESTURE_DOWN;	// PTT sends only DOWN and UP (raw edges)
+@@ -3736,6 +3740,12 @@ void ui_app_key(const input_event_t *ev)
+ 				radio_req_bcast_toggle();
+ 			}
+ 			return;
++#endif
++#if CONFIG_APRS_RX
++		case ACT_APRS_HEARD:
++			if (!ptt_held && view->state != RS_TX && stack[sp].scr != SCR_APRS_HEARD)
++				ui_push(SCR_APRS_HEARD, 0);
++			return;
+ #endif
+ 		case ACT_SCAN_SKIP:
+ 			scan_skip_key();
+diff --git a/core/ui/ui_aprs.c b/core/ui/ui_aprs.c
+index da1ae57..7665c85 100644
+--- a/core/ui/ui_aprs.c
++++ b/core/ui/ui_aprs.c
+@@ -1,11 +1,12 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Tools > APRS (docs/spec/aprs.md 10): what APRS is doing (callsign, frequency, position, next beacon, or why nothing
+ // can be sent) and the everyday choices, one row each: send now, automatic beacons, the frequency (region), the RF
+ // power (as the channel, or a level of its own), the digipeater path (the hops), our SSID, the interval, SmartBeaconing (its own
+ // page, aprs-smart), the way out (radio / DMR / both), the beacon's symbol and comment (RF), KISS on the host port, and the stations heard
+ // (receive builds). Where the position comes from is the position service's (Settings > Location, ui_position.c). The
+-// rest (a symbol outside the list, digital format, iGate, digipeater) is set with qdmr, the debug link or
++// rest (a symbol outside the list, iGate, digipeater) is set with qdmr, the debug link or
+ // tools/rfoundry_debug.py (aprs.md 11).
+ #include <string.h>
+ #include "ui_nav.h"
+@@ -52,12 +53,13 @@ WEAK void ui_svc_aprs_comment(char out[APRS_COMMENT_SET_MAX + 1]) { out[0] = '\0
+ WEAK bool ui_svc_aprs_set_comment(const char *text) { (void)text; return false; }
+ 
+ enum { AP_SEND, AP_AUTO, AP_FREQ, AP_POWER, AP_PATH, AP_SSID, AP_INTERVAL, AP_SMART, AP_VIA, AP_KISS,
+-	AP_HEARD, AP_RX_MUTE, AP_DMR_DST, AP_SYMBOL, AP_COMMENT, AP_COUNT };
++	AP_HEARD, AP_RX_MUTE, AP_DMR_DST, AP_SYMBOL, AP_COMMENT, AP_FORMAT, AP_DMR_PROTOCOL, AP_COUNT };
+ static uint8_t aprs_edit = AP_COUNT, aprs_digits_len;
+ static char aprs_digits[UI_ENTRY_MAX + 1];
+ 
+ // The rows this build shows, in order: the packet rows (SSID too) only with the AX.25 backend (CONFIG_APRS_AFSK),
+ // "Send via" only when there is a choice (both backends built)
++// Append the two format rows without changing any existing shortcuts.
+ static const uint8_t rows[] = {
+ 	AP_SEND, AP_AUTO,
+ #if CONFIG_APRS_AFSK
+@@ -78,7 +80,11 @@ static const uint8_t rows[] = {
+ #endif
+ 	AP_KISS,
+ #if CONFIG_APRS_AFSK
+-	AP_HEARD, AP_SSID,	// set once: last, so the rows above keep their digits
++	AP_HEARD, AP_SSID,
++	AP_FORMAT,
++#endif
++#if CONFIG_APRS_DMR
++	AP_DMR_PROTOCOL,
+ #endif
+ };
+ #define N_ROWS	((uint16_t)(sizeof(rows) / sizeof(rows[0])))
+@@ -295,7 +301,9 @@ static void aprs_item(uint16_t i, ui_item_t *it)
+ 		TRN(APRS_LABEL_SMARTBEACONING, "SmartBeaconing"), TRN(APRS_LABEL_SEND_VIA, "Send via"),
+ 		TRN(APRS_LABEL_KISS_ON_USB, "KISS on USB"), TRN(APRS_ROW_STATIONS_HEARD, "Stations heard"),
+ 		TRN(APRS_LABEL_RX_MUTE, "Mute APRS audio"), TRN(APRS_LABEL_DMR_DST, "DMR destination"),
+-		TRN(APRS_LABEL_SYMBOL, "Symbol"), TRN(APRS_LABEL_COMMENT, "Comment") };
++		TRN(APRS_LABEL_SYMBOL, "Symbol"), TRN(APRS_LABEL_COMMENT, "Comment"),
++		TRN(APRS_BEACON_FORMAT, TEXT_ALT_OPEN "Beacon format" TEXT_ALT_NEXT "Format" TEXT_ALT_CLOSE),
++		TRN(APRS_DMR_PROTOCOL, TEXT_ALT_OPEN "DMR protocol" TEXT_ALT_NEXT "DMR mode" TEXT_ALT_CLOSE) };
+ 	aprs_view_t v;
+ 	aprs_cfg_t c;
+ 	bool built = ui_svc_aprs_view(&v);
+@@ -306,7 +314,7 @@ static void aprs_item(uint16_t i, ui_item_t *it)
+ 		return;
+ 	}
+ 	// Keep the shortcuts past the unnumbered setup rows.
+-	if (i == AP_RX_MUTE || i == AP_DMR_DST)
++	if (i == AP_RX_MUTE || i == AP_DMR_DST || i == AP_FORMAT || i == AP_DMR_PROTOCOL)
+ 		shortcut = 10;
+ 	else if (i == AP_KISS || i == AP_HEARD || i == AP_SSID)
+ 		shortcut -= CONFIG_APRS_DMR + CONFIG_APRS_RX;
+@@ -368,6 +376,13 @@ static void aprs_item(uint16_t i, ui_item_t *it)
+ 	case AP_SMART: sb_str(&b, c.smart ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
+ 	case AP_VIA: sb_str(&b, tr(via_names[c.via < APRS_VIA_COUNT ? c.via : 0])); break;
+ 	case AP_DMR_DST: sb_u32(&b, c.dmr_dst, 1); break;
++	case AP_FORMAT:
++		sb_str(&b, c.compressed ? TR(APRS_FORMAT_BASE91, "Base-91") :
++			TR(APRS_FORMAT_UNCOMPRESSED, "Uncompressed"));
++		break;
++	case AP_DMR_PROTOCOL:
++		sb_str(&b, c.dmr_udt ? "ETSI UDT" : "Motorola LRRP");
++		break;
+ 	case AP_KISS: sb_str(&b, c.kiss ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
+ 	case AP_RX_MUTE: sb_str(&b, c.rx_mute ? TR(VALUE_ON, "On") : TR(VALUE_OFF, "Off")); break;
+ 	case AP_SYMBOL: {
+@@ -464,6 +479,8 @@ static void aprs_select(uint16_t i, bool hold)
+ 	case AP_INTERVAL: c.interval_s = intervals[(interval_index(c.interval_s) + 1u) % N_INTERVALS]; break;
+ 	case AP_SMART: ui_push(SCR_APRS_SMART, 0); return;
+ 	case AP_VIA: c.via = (uint8_t)((c.via + 1u) % APRS_VIA_COUNT); break;
++	case AP_FORMAT: c.compressed = !c.compressed; break;
++	case AP_DMR_PROTOCOL: c.dmr_udt = !c.dmr_udt; break;
+ 	case AP_DMR_DST:
+ 		aprs_begin_edit(AP_DMR_DST);
+ 		return;
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index b68ccce..f59213e 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -3347,6 +3347,7 @@ static int hex_value(char c)
+ }
+ 
+ static channel_t ced_orig;		// what is stored
++static uint32_t chdelete_serial;	// codeplug revision when the user opened the question
+ static bool ced_new;			// not stored yet (New from current settings)
+ static uint8_t ced_edit = CE_NONE;	// the row whose editor is open
+ static int32_t ced_val;			// spinner: power level (power_count = the radio's), color code, time-out
+@@ -5275,6 +5276,11 @@ static bool chinfo_key(const input_event_t *ev)
+ {
+ 	bool press = ev->gesture == GESTURE_PRESS || ev->gesture == GESTURE_LONG;
+ 	if (ced_edit == CE_NONE) {
++		if (ev->action == ACT_CONTEXT && ev->gesture == GESTURE_PRESS && ced_num != 0 && !ced_new) {
++			chdelete_serial = codeplug_serial();
++			ui_push(SCR_CHDELETE, ced_num);
++			return true;
++		}
+ 		if (ev->action == ACT_BACK && ev->gesture == GESTURE_PRESS && ced_num != 0 &&
+ 				(ced_new || ced_changed(CE_COUNT))) {
+ 			discard_contact = false;
+@@ -5590,13 +5596,24 @@ static void chinfo_select(uint16_t i, bool hold)
+ #endif
+ }
+ 
++#if CONFIG_CHANNEL_EDIT
++static const char *chinfo_hint(void)
++{
++	if (ced_new || !ced_num || ced_edit != CE_NONE)
++		return TR(HINT_OK_CHANGE_HOLD_OK_SAVE, TEXT_ALT_OPEN "OK change  hold OK save  Back"
++			TEXT_ALT_NEXT "OK change  hold OK save" TEXT_ALT_CLOSE);
++	return TR(CHAN_HINT_EDIT_DELETE, TEXT_ALT_OPEN "OK change  hold OK save  # delete"
++		TEXT_ALT_NEXT "OK change  # delete" TEXT_ALT_CLOSE);
++}
++#endif
++
+ static const ui_scr_def_t chinfo_screen = {
+-	.name = "channel", .flags = SF_LIST | SF_FIELD, .empty = TRN(CHAN_EMPTY_CHANNEL, "Empty channel"),
++	.name = "channel", .empty = TRN(CHAN_EMPTY_CHANNEL, "Empty channel"),
+ #if CONFIG_CHANNEL_EDIT
+-	.hint = TRN(HINT_OK_CHANGE_HOLD_OK_SAVE, TEXT_ALT_OPEN "OK change  hold OK save  Back"
+-		TEXT_ALT_NEXT "OK change  hold OK save" TEXT_ALT_CLOSE),
++	.flags = SF_LIST | SF_FIELD | SF_HINT_FN, .hint_fn = chinfo_hint,
+ 	.key = chinfo_key,
+ #else
++	.flags = SF_LIST | SF_FIELD,
+ 	.hint = TRN(CHAN_HINT_TUNE, "OK tunes to it  Back"),
+ #endif
+ 	.count = chinfo_count, .item = chinfo_item, .select = chinfo_select, .title = chinfo_title,
+@@ -5608,6 +5625,46 @@ static const ui_scr_def_t chinfo_screen = {
+ 
+ static uint16_t discard_count(void) { return 2; }
+ 
++static void chdelete_item(uint16_t i, ui_item_t *it)
++{
++	str_copy(it->label, sizeof it->label, i == 0 ? TR(CHAN_DELETE_CANCEL, "Cancel") :
++		TR(ZONE_ROW_CONFIRM_DELETE, "Yes, delete"));
++	if (i != 0)
++		it->flags |= UI_ITEM_WARN;
++}
++
++static void chdelete_select(uint16_t i, bool hold)
++{
++	(void)hold;
++	if (i == 0) {
++		ui_pop();
++		return;
++	}
++	if (ui_view()->state == RS_TX || !ui_svc_delete_channel(ui_frame()->arg, chdelete_serial)) {
++		ui_toast(TR(CHAN_DELETE_FAILED, "Couldn't delete channel"));
++		return;
++	}
++	ui_pop();
++	ui_pop();
++}
++
++static const char *chdelete_body(void)
++{
++	RENDER_TEXT(name, 48);
++	sbuf_t b;
++	sb_init(&b, name, name_capacity);
++	sb_u32(&b, ui_frame()->arg, 1);
++	sb_chr(&b, ' ');
++	sb_str(&b, ced_orig.name);
++	return name;
++}
++
++static const ui_scr_def_t chdelete_screen = {
++	.name = "channel-delete", .flags = SF_LIST,
++	.prefix = TRN(CHAN_DELETE_ASK, "Delete from all zones?"),
++	.body = chdelete_body, .count = discard_count, .item = chdelete_item, .select = chdelete_select,
++};
++
+ static void discard_item(uint16_t i, ui_item_t *it)
+ {
+ 	str_copy(it->label, sizeof it->label, i == 0 ? TR(DISCARD_ROW_KEEP_EDITING, "No, keep editing") :
+@@ -9920,6 +9977,9 @@ static const int16_t v_keyfn_press[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_MONITO
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 					KEYFN_BCAST_FM,
+ #endif
++#if CONFIG_APRS_RX
++					KEYFN_APRS_HEARD,
++#endif
+ #if CONFIG_YSF
+ 					 KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
+@@ -9958,6 +10018,9 @@ static const tr_id_t n_keyfn_press[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYF
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 					TRN(HOME_CHIP_BROADCAST_FM, "Broadcast FM"),
+ #endif
++#if CONFIG_APRS_RX
++					TRN(APRS_ROW_STATIONS_HEARD, "Stations heard"),
++#endif
+ #if CONFIG_YSF
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
+@@ -9990,6 +10053,9 @@ static const int16_t v_keyfn_hold[] = { KEYFN_DEFAULT, KEYFN_NONE, KEYFN_TALK_TA
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 					KEYFN_BCAST_FM,
+ #endif
++#if CONFIG_APRS_RX
++					KEYFN_APRS_HEARD,
++#endif
+ #if CONFIG_YSF
+ 					KEYFN_DGID_UP, KEYFN_DGID_DOWN,
+ #endif
+@@ -10027,6 +10093,9 @@ static const tr_id_t n_keyfn_hold[] = { TRN(VALUE_DEFAULT, "Default"), TRN(KEYFN
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 					TRN(HOME_CHIP_BROADCAST_FM, "Broadcast FM"),
+ #endif
++#if CONFIG_APRS_RX
++					TRN(APRS_ROW_STATIONS_HEARD, "Stations heard"),
++#endif
+ #if CONFIG_YSF
+ 					     TRN(KEYFN_VALUE_DGID_UP, "DG-ID up"), TRN(KEYFN_VALUE_DGID_DOWN, "DG-ID down"),
+ #endif
+@@ -11965,6 +12034,7 @@ const ui_scr_def_t *const ui_scr[SCR_COUNT] = {
+ 	[SCR_CHANNELS] = &chlist_screen, [SCR_CHANNEL] = &chinfo_screen,
+ #if CONFIG_CHANNEL_EDIT
+ 	[SCR_TEXT] = &text_screen, [SCR_DISCARD] = &discard_screen,
++	[SCR_CHDELETE] = &chdelete_screen,
+ #if CONFIG_CONTACT_EDIT
+ 	[SCR_CONTACT_EDIT] = &contact_edit_screen,
+ #endif
+diff --git a/core/ui/ui_nav.h b/core/ui/ui_nav.h
+index d53debe..1c19783 100644
+--- a/core/ui/ui_nav.h
++++ b/core/ui/ui_nav.h
+@@ -26,7 +26,7 @@ typedef enum {
+ 	SCR_CHANNELS, SCR_CHANNEL,	// every codeplug channel by number; one channel's settings (arg = its number)
+ 	SCR_CRASH,			// the crash log's record (arg 1: the prompt after the restart; CONFIG_CRASH_SCREEN)
+ 	SCR_CRASH_TO,			// the crash report's target, picked from the contacts (CONFIG_CRASH_REPORT)
+-	SCR_TEXT, SCR_CHPICK, SCR_DISCARD,	// the channel editor's name entry, contact / list picker, unsaved changes
++	SCR_TEXT, SCR_CHPICK, SCR_DISCARD, SCR_CHDELETE,	// the channel editor's name entry, contact / list picker, unsaved changes
+ 	SCR_DUAL, SCR_DUAL_PICK, SCR_DUAL_ZONE,	// dual watch: its actions, a channel for A or B (arg: the pane), a zone
+ 	// Zone sharing (CONFIG_ZONE_SHARE): send the zone or channel (SCR_SHARE only without the zone editor, whose menus
+ 	// send them), to whom; an offer, its channels, the zone a channel joins
+diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
+index 04b776b..a29e655 100644
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -144,12 +144,13 @@ static bool cu_quick(const radio_view_t *v, const ui_state_t *s);
+ #if CONFIG_DUAL_WATCH
+ static bool cu_home_dual(const radio_view_t *v, const ui_state_t *s);
+ #endif
+-#if CONFIG_UI_BUBBLE_FONT
+ static bool cu_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l);
++#if CONFIG_UI_BUBBLE_FONT
+ static int cu_list_body_fits(const ui_list_t *l);
+ static int cu_wrap_width(const char *s);
+ #else
+ static void cu_compact_palette(void);
++static int cu_list_rows(const ui_list_t *l);
+ #endif
+ #endif
+ 
+@@ -6280,6 +6281,11 @@ bool ui_list_body_fits(const ui_state_t *s, const ui_list_t *l)
+ 
+ int ui_list_rows(const ui_list_t *l)
+ {
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && !CONFIG_UI_BUBBLE_FONT
++	int bubble_rows = cu_list_rows(l);
++	if (bubble_rows)
++		return bubble_rows;
++#endif
+ 	int y = list_top(NULL, NULL, l, false);
+ 	if (l->body != NULL)
+ 		y = wrap_text(ui_layout.small, l->body, y, y + (ui_layout.hint_y - y) / 2 + ui_layout.small->h, false, 0) + 2;
+@@ -6399,7 +6405,7 @@ static __attribute__((noinline)) int factory_hub_icon(int x, int y, int row_h, c
+ 
+ void ui_draw_list(const radio_view_t *v, const ui_state_t *s, const ui_list_t *l)
+ {
+-#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES && CONFIG_UI_BUBBLE_FONT
++#if CONFIG_UI_KAWAII && CONFIG_UI_BUBBLES
+ 	if (custom_ui_enabled() && cu_list(v, s, l))
+ 		return;
+ #endif
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index a4cb540..6bd6833 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -263,6 +263,10 @@ bool ui_svc_monitor_toggle(bool from_hold);	// FM latch, including a Monitor key
+ bool ui_svc_vox(bool on);
+ // Make temporary channel changes permanent (storage-cps): false when busy, off a stored channel, or unavailable
+ bool ui_svc_save_channel(void);
++#if CONFIG_CHANNEL_EDIT
++// Queue the deletion the user confirmed. Reject a slot that changed while the prompt was open.
++bool ui_svc_delete_channel(uint16_t number, uint32_t serial);
++#endif
+ #if CODEPLUG_DM32_ZONE_SCAN
+ bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on);
+ #endif
+@@ -710,6 +714,7 @@ typedef enum {
+ 	UI_EV_HOTSPOT_STARTED,	// the host started hotspot mode
+ 	UI_EV_SCAN_STOPPED,	// the scan stopped on a channel
+ 	UI_EV_CALL_ALERT_RESULT,	// our call alert: ok = the radio answered, else no answer after the retries
++	UI_EV_CHANNEL_DELETED,	// a confirmed channel deletion completed on the storage task
+ 	UI_EV_SAVE_FAILED,	// a save to the codeplug the UI asked for failed later (why: what failed)
+ 	UI_EV_POWER_OFF_FAILED,	// auto power off dropped the power latch but the radio is still on (the knob holds it)
+ 	UI_EV_ZONE_OFFER,	// another radio (id, name) offers a zone or channel (index 1): text "Zone Club, 24 channels"
+diff --git a/core/ui/ui_svc_storage.c b/core/ui/ui_svc_storage.c
+index db9b179..f715c8f 100644
+--- a/core/ui/ui_svc_storage.c
++++ b/core/ui/ui_svc_storage.c
+@@ -1942,6 +1942,35 @@ bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on)
+ }
+ #endif
+ 
++#if CONFIG_CHANNEL_EDIT
++// Run the zone scan on the storage task. A CPS write may have reused the number since the prompt opened.
++static void delete_channel_job(void *ctx)
++{
++	(void)ctx;
++	bool ok = radio_get_state() != RS_TX;
++	storage_lock();
++	ok = ok && codeplug_serial() == job.id && codeplug_channel(job.channel, &job.now) &&
++	     codeplug_delete_channel(job.channel);
++	storage_unlock();
++	if (!ok) {
++		save_failed(TRN(CHAN_DELETE_FAILED, "Couldn't delete channel"));
++		return;
++	}
++	ui_event_t ev = { .kind = UI_EV_CHANNEL_DELETED };
++	ui_notify(&ev);
++}
++
++bool ui_svc_delete_channel(uint16_t number, uint32_t serial)
++{
++	if (!number || number > CODEPLUG_CHANNELS_MAX || job_busy() || codeplug_foreign() ||
++	    codeplug_serial() != serial)
++		return false;
++	job.channel = number;
++	job.id = serial;
++	return storage_job_post(delete_channel_job, NULL);
++}
++#endif
++
+ static bool write_channel_post(uint16_t number, const channel_t *ch, uint16_t from, const void *conv, bool own)
+ {
+ 	if (number == 0 || number > CODEPLUG_CHANNELS_MAX || job_busy()) {
+diff --git a/core/ui/ui_svc_stub.c b/core/ui/ui_svc_stub.c
+index 18d575a..c6fefce 100644
+--- a/core/ui/ui_svc_stub.c
++++ b/core/ui/ui_svc_stub.c
+@@ -111,6 +111,9 @@ WEAK bool ui_svc_hear_all(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_privacy(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_monitor(bool on) { (void)on; return false; }
+ WEAK bool ui_svc_monitor_toggle(bool from_hold) { (void)from_hold; return false; }
++#if CONFIG_CHANNEL_EDIT
++WEAK bool ui_svc_delete_channel(uint16_t number, uint32_t serial) { (void)number; (void)serial; return false; }
++#endif
+ WEAK bool ui_svc_vox(bool on) { (void)on; return false; }
+ #if CODEPLUG_DM32_ZONE_SCAN
+ WEAK bool ui_svc_scan_selection_set(bool channel, int16_t index, bool on)
+diff --git a/docs/spec/aprs.md b/docs/spec/aprs.md
+index b81ec98..342ed8d 100644
+--- a/docs/spec/aprs.md
++++ b/docs/spec/aprs.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ <!-- Copyright (c) 2026 The RadioFoundry Authors -->
+ 
+ # APRS
+@@ -437,6 +438,10 @@ in the radio's own APRS-IS client (`CONFIG_NET_APRSIS`, `tcp-services.md` 7), wh
+ 
+ ## 10. UI
+ 
++The two unnumbered rows at the end select the position encoding. Beacon format (AFSK) toggles
++`compressed` between Base-91 and uncompressed. DMR protocol (DMR) toggles `dmr_udt` between Motorola LRRP
++and ETSI UDT. Both use the existing APRS settings path and leave the route and beacon triggers unchanged.
++
+ Tools > APRS (`ui_aprs.c`): the body shows the callsign and frequency, why nothing can be sent (no callsign, no
+ frequency, not amateur, no AFSK), the position and its source, the next beacon and the count sent. Rows: Send
+ position now, Automatic beacons, Frequency (region: N America 144.390, Europe 144.800, Australia 145.175, New Zealand
+@@ -454,16 +459,15 @@ its distance and compass point from ours, `position_now` as DMR GPS Info uses it
+ left out first when the row is too narrow, and nothing without a position on either side; that row's age is the
+ position's, `pos_ms`, else the last packet's. An object's or item's position is not stored as its sender's; a
+ station's position is dropped at 24 h, `STATION_POS_MS`, so its age never wraps). On a radio without
+-`board.afsk`, Power, Path, Symbol, Comment and SSID are dimmed, and so is Frequency unless the build receives APRS. SSID (the last
+-row, so the rows above keep their digits): 0-15, OK steps up and wraps 15 to 0, a long OK steps down.
++`board.afsk`, Power, Path, Symbol, Comment and SSID are dimmed, and so is Frequency unless the build receives APRS. SSID (before the format rows): 0-15, OK steps up and wraps 15 to 0, a long OK steps down.
+ 
+ The page shows the rows the build has:
+ 
+ | Build | Rows left out | Body |
+ |---|---|---|
+ | Both backends | none | callsign and frequency, why RF is blocked, position, next beacon, count |
+-| No `CONFIG_APRS_DMR` | Send via, DMR destination | the same |
+-| No `CONFIG_APRS_AFSK` | Frequency, Power, Path, Send via, Symbol, Comment, Stations heard, SSID; "KISS on USB" reads "NMEA on USB" | position, next beacon, count |
++| No `CONFIG_APRS_DMR` | DMR protocol, Send via, DMR destination | the same |
++| No `CONFIG_APRS_AFSK` | Beacon format, Frequency, Power, Path, Send via, Symbol, Comment, Stations heard, SSID; "KISS on USB" reads "NMEA on USB" | position, next beacon, count |
+ 
+ SmartBeaconing (`aprs-smart`): SmartBeaconing (On / Off), Low speed, High speed, Slow rate, Fast rate, Turn angle,
+ Turn slope, Turn time, numbered 1-8. OK steps a value up and wraps at its top to its bottom; a long OK steps down and
+diff --git a/docs/spec/ui.md b/docs/spec/ui.md
+index dda7e1f..90024ea 100644
+--- a/docs/spec/ui.md
++++ b/docs/spec/ui.md
+@@ -221,6 +221,12 @@ based on the visible history. The backlight uses its active brightness while the
+ 
+ ### 2.1 Channel editor
+ 
++On a saved channel outside field entry, Context opens the channel deletion question with Cancel selected.
++Only Yes, delete submits a storage job. The job checks the codeplug revision and transmit state, removes
++zone memberships, matching priorities and the channel tag, then frees the slot. A failed read of the zone
++index prevents deletion. The codeplug serial refreshes the channel list. Success is reported on completion.
++
++
+ The Channel screen edits a working copy of the channel. Nothing is written until the user saves.
+ 
+ Rows by kind. A row with two values flips on OK; a row with more opens the spinner, so the knob picks the value
+diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
+index cdcafad..b1d1513 100644
+--- a/docs/user/07-channels-zones-vfo.md
++++ b/docs/user/07-channels-zones-vfo.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ 
+ # Channels, Zones and the VFO
+ 
+@@ -127,6 +128,13 @@ row ends with the RX frequency and the talkgroup (DMR) or FM. A long name stays
+   A channel in no zone says "Not in any zone".
+ - The first row, **New from current**, starts a new channel from what the radio uses now (below).
+ 
++## Deleting a saved channel
++
++Open **Channels**, select the saved channel with **OK**, then press **#** outside a field. **Cancel** is
++selected first. Choose **Yes, delete** and press **OK** to remove the channel from the radio and every zone
++that lists it. The zones themselves stay. **Back** cancels. To remove a channel from only one zone, edit
++that zone instead. Wait for **Channel deleted** before reusing the number.
++
+ ## Editing a channel
+ 
+ The channel's page lists every setting: name, mode, RX and TX frequency, power, RX only, then bandwidth, tones,
+diff --git a/docs/user/13-aprs.md b/docs/user/13-aprs.md
+index 557bd51..58ed7b9 100644
+--- a/docs/user/13-aprs.md
++++ b/docs/user/13-aprs.md
+@@ -1,4 +1,5 @@
+ <!-- SPDX-License-Identifier: MIT -->
++<!-- Copyright (c) 2026 lyra XE1POC (changes) -->
+ 
+ # APRS
+ 
+@@ -87,6 +88,13 @@ positions sent over DMR.
+ The path is also in the codeplug's first APRS configuration, which qdmr edits. A change on the radio is written
+ there too, and a codeplug written with a different path changes the radio's. Whichever changed last is used.
+ 
++## Beacon format and DMR protocol
++
++Scroll to the end of **Tools > APRS**. Press **OK** on **Beacon format** to switch between compressed
++**Base-91** and **Uncompressed** positions on AX.25. On **DMR protocol**, press **OK** to switch between
++**Motorola LRRP** and **ETSI UDT**. Use the protocol your network expects. Only the rows for the available
++APRS modes appear. Changing either setting saves it without sending a position or enabling automatic beacons.
++
+ ## SSID
+ 
+ The SSID tells your stations apart on APRS: a mobile and a handheld with the same callsign need different ones
+diff --git a/hal/hal_input.h b/hal/hal_input.h
+index 99cc216..fb61887 100644
+--- a/hal/hal_input.h
++++ b/hal/hal_input.h
+@@ -39,6 +39,7 @@ typedef enum {
+ 	ACT_BCAST_FM,		// broadcast receiver shortcut
+ 	ACT_LINK,		// the node behind the channel: Link (a network, D-STAR), Wires-X, the M17 gateway (a side key function)
+ 	ACT_TIMESLOT,		// DMR: the other timeslot, for now (a side key function)
++	ACT_APRS_HEARD,	// stations heard on receive
+ 	ACT_COUNT
+ } input_action_t;
+ 
+diff --git a/tests/host/aprsRadioTest.c b/tests/host/aprsRadioTest.c
+index e6c6a4d..8dc8f73 100644
+--- a/tests/host/aprsRadioTest.c
++++ b/tests/host/aprsRadioTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // APRS through the radio core (docs/spec/aprs.md 6, 7, 9): the engine (core/aprs/aprs.c) and radio_sm.c's APRS block
+ // in an FM-only build, against a fake board with an AFSK transmitter whose tones are decoded back to AX.25 frames.
+ // Defaults (nothing sent), the amateur and callsign rules, beacon triggers and the hard minimum, CSMA on a busy
+@@ -1625,6 +1626,20 @@ static void test_cfg_store(void)
+ 	run(200);
+ 	aprs_get_cfg(&b);
+ 	CHECK(b.region == APRS_REGION_BR && aprs_cfg_freq(&b) == 145570000u && b.freq_hz == 145825000u);
++	// The on-radio format choices persist independently and leave the other beacon settings intact.
++	c.compressed = false;
++	aprs_set_cfg(&c, now);
++	reload_settings();
++	run(200);
++	aprs_get_cfg(&b);
++	CHECK(!b.compressed && b.dmr_udt && b.ssid == c.ssid && b.via == c.via);
++	c.compressed = true;
++	c.dmr_udt = false;
++	aprs_set_cfg(&c, now);
++	reload_settings();
++	run(200);
++	aprs_get_cfg(&b);
++	CHECK(b.compressed && !b.dmr_udt && b.dmr_dst == c.dmr_dst && b.path == c.path);
+ 	// Out of range on the way in: kept in range
+ 	c.ssid = 40;
+ 	c.level = 200;
+diff --git a/tests/host/codeplugEditTest.c b/tests/host/codeplugEditTest.c
+index 37f0471..5c7fd76 100644
+--- a/tests/host/codeplugEditTest.c
++++ b/tests/host/codeplugEditTest.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Codeplug editing on a simulated NOR flash with the DM-1701 map: the open-firmware record encoder against the decoder,
+ // bytes the model doesn't own kept, the built-in set turned into a stored codeplug by the first edit, zones,
+ // contacts and RX group lists, and the round trip read -> write -> read (model and image), with power cuts. Another
+@@ -413,6 +414,37 @@ static void test_zones(void)
+ 	CHECK(sim_flash_violations() == 0);
+ }
+ 
++static void test_delete_channel_from_zones(void)
++{
++	fresh();
++	channel_t ch = make("Disposable", 145500000, 145500000);
++	CHECK(codeplug_set_channel(20, &ch));
++	zone_t a = { .name = "A", .count = 3, .priority = 20, .channels = { 1, 20, 3 } };
++	zone_t b = { .name = "B", .count = 1, .channels = { 20 } };
++	CHECK(codeplug_set_zone(0, &a) && codeplug_set_zone(1, &b));
++	zone_t other = { .name = "Keep", .count = 2, .priority = 3, .channels = { 3, 1 } };
++	CHECK(codeplug_set_zone(2, &other));
++	// Incomplete index at boot or an unreadable member list at deletion: keep the channel allocated.
++	sim_flash_bad_read(EE + 0x8030u, 1u);
++	CHECK(codeplug_init() == CODEPLUG_OPENFW);
++	sim_flash_bad_read(0, 0);
++	CHECK(!codeplug_delete_channel(20) && codeplug_channel(20, &ch));
++	CHECK(codeplug_init() == CODEPLUG_OPENFW);
++	sim_flash_bad_read(EE + 0x8040u, 2u);
++	CHECK(!codeplug_delete_channel(20) && codeplug_channel(20, &ch));
++	sim_flash_bad_read(0, 0);
++	CHECK(codeplug_delete_channel(20) && !codeplug_channel(20, &ch));
++	ch = make("Replacement", 145600000, 145600000);
++	CHECK(codeplug_set_channel(20, &ch));
++	CHECK(codeplug_init() == CODEPLUG_OPENFW);
++	CHECK(codeplug_zone(0, &a) && a.count == 2 && a.priority == 0 &&
++	      a.channels[0] == 1 && a.channels[1] == 3);
++	CHECK(codeplug_zone(1, &b) && b.count == 0);
++	CHECK(codeplug_zone(2, &other) && other.count == 2 && other.priority == 3 &&
++	      other.channels[0] == 3 && other.channels[1] == 1);
++	CHECK(sim_flash_violations() == 0);
++}
++
+ #if CONFIG_DMR
+ static void test_dmr(void)
+ {
+@@ -949,6 +981,7 @@ int main(void)
+ 	test_dmr_crc_diag_channel();
+ 	test_unread();
+ 	test_zones();
++	test_delete_channel_from_zones();
+ #if CONFIG_DMR
+ 	test_dmr();
+ #endif
+diff --git a/tests/host/keyassignTest.c b/tests/host/keyassignTest.c
+index ac44297..f7d203f 100644
+--- a/tests/host/keyassignTest.c
++++ b/tests/host/keyassignTest.c
+@@ -182,6 +182,9 @@ static void test_toggles(void)
+ #endif
+ #if CONFIG_BCAST_FM && CONFIG_VFO_FM
+ 		{ KEYFN_BCAST_FM, 26, ACT_BCAST_FM },
++#endif
++#if CONFIG_APRS_RX
++		{ KEYFN_APRS_HEARD, 29, ACT_APRS_HEARD },
+ #endif
+ 		{ KEYFN_SCAN_SKIP, 21, ACT_SCAN_SKIP }, { KEYFN_MONITOR_TOGGLE, 22, ACT_MONITOR_TOGGLE },
+ #if CONFIG_YSF
+@@ -191,7 +194,7 @@ static void test_toggles(void)
+ 	// Stored in the codeplug's slots: append only, so every value that shipped keeps its number
+ 	CHECK(KEYFN_DEFAULT == 0 && KEYFN_NONE == 1 && KEYFN_MONITOR == 2 && KEYFN_TALK_TARGET == 3 &&
+ 	      KEYFN_POWER == 4 && KEYFN_ZONE_UP == 5 && KEYFN_ZONE_DOWN == 6 && KEYFN_SCAN == 7 && KEYFN_EMERGENCY == 8);
+-	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_COUNT == 29);
++	CHECK(KEYFN_HEAR_ALL == 9 && KEYFN_MONITOR_LATCH == 10 && KEYFN_DMR_REPLAY == 20 && KEYFN_COUNT == 30);
+ 	CHECK(KEYFN_SCAN_SKIP == 21 && KEYFN_MONITOR_TOGGLE == 22 && KEYFN_DGID_UP == 23 && KEYFN_DGID_DOWN == 24);
+ 	CHECK(KEYFN_TALKAROUND == 25 && KEYFN_BCAST_FM == 26 && KEYFN_LINK == 27 && KEYFN_TIMESLOT == 28);
+ 	for (unsigned i = 0; i < sizeof t / sizeof t[0]; i++) {
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 6812636..d9ea50d 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -1603,8 +1603,14 @@ static void test_fm_squelch_noise_spikes(void)
+ 				CHECK(sm.view.state == RS_RX && hw.audio && sm.close_count == 0);
+ 			}
+ 
+-			// Real carrier loss still closes on the second sample, even at the ordinary close line.
+-			rx_signal(threshold + RADIO_SQL_HYST_DB, true);
++			// Raw 42 cannot open L1, but should not close it again after raw 41.
++			if (level == 1) {
++				rx_signal(fd6818_noise(42), true);
++				poll_for(4 * RADIO_POLL_MS);
++				CHECK(sm.view.state == RS_RX && hw.audio && !sm.close_count);
++			}
++			// Actual loss still closes after two polls on either band.
++			rx_signal(level == 1 ? fd6818_noise(43) : threshold + RADIO_SQL_HYST_DB, true);
+ 			poll_for(RADIO_POLL_MS);
+ 			CHECK(sm.view.state == RS_RX && hw.audio);
+ 			poll_for(RADIO_POLL_MS);
+@@ -6717,8 +6723,24 @@ static void test_ui_settings(void)
+ 	CHECK(!sm.view.vfo && sm.view.channel_number == 4);
+ 	CHECK(!ui_svc_save_talk_target(0, false));
+ 	CHECK(storage_job_post(test_job, NULL));
++#if CONFIG_CHANNEL_EDIT
++	CHECK(!ui_svc_delete_channel(4, cp_serial));
++#endif
+ 	CHECK(!ui_svc_save_channel() && !ui_svc_save_talk_target(9, false) && !ui_svc_factory_reset());
+ 	storage_job_poll();
++#if CONFIG_CHANNEL_EDIT
++	// A stale confirmation and a codeplug change after queuing must both preserve the channel.
++	CHECK(!ui_svc_delete_channel(0, cp_serial) && !ui_svc_delete_channel(4, cp_serial - 1u));
++	n_ev = 0;
++	CHECK(ui_svc_delete_channel(4, cp_serial) && used[4]);
++	cp_serial++;
++	storage_job_poll();
++	CHECK(used[4] && n_ev == 1 && last_ev.kind == UI_EV_SAVE_FAILED);
++	n_ev = 0;
++	CHECK(ui_svc_delete_channel(4, cp_serial) && used[4]);
++	storage_job_poll();
++	CHECK(!used[4] && n_ev == 1 && last_ev.kind == UI_EV_CHANNEL_DELETED);
++#endif
+ 	used[4] = false;			// the channel is gone from the codeplug before the job runs
+ 	n_ev = 0;
+ 	CHECK(ui_svc_save_channel());
+diff --git a/tests/host/radioListenBandsTest.c b/tests/host/radioListenBandsTest.c
+index 12cf241..0836fa6 100644
+--- a/tests/host/radioListenBandsTest.c
++++ b/tests/host/radioListenBandsTest.c
+@@ -998,6 +998,17 @@ static void test_bcast_scan(void)
+ 	CHECK(sm.view.scan_phase == SCAN_PH_HOLD && sm.view.state == RS_RX && bc.audio && bc.khz == 88100);
+ 	req(RREQ_SCAN, RSCAN_STOP);
+ 
++	// The frequency is ready immediately but the station level arrives at the fourth poll.
++	bc.settle_ms = 0;
++	bc.rssi = 5;
++	req(RREQ_VFO_SET, 107900000);
++	scan_range(88100000, 107900000);
++	run(75);
++	bc.rssi = 70;
++	run(25);
++	CHECK(bc.khz == 88100 && sm.view.scan_phase == SCAN_PH_HOLD && bc.audio);
++	req(RREQ_SCAN, RSCAN_STOP);
++
+ 	// A manually entered off-grid frequency should not shift the scan's channel grid.
+ 	bc.settle_ms = 0;
+ 	req(RREQ_VFO_SET, 90250000);
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 06f08dc..a6f8ae5 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -571,6 +571,7 @@ static void aprs_sim_reset(void)
+ 	aprs_sim.cfg.ssid = 7;
+ 	aprs_sim.cfg.path = APRS_PATH_WIDE1_WIDE2;
+ 	aprs_sim.cfg.level = 50;
++	aprs_sim.cfg.compressed = true;
+ 	aprs_sim.cfg.sym_table = '/';	// the engine's default symbol
+ 	aprs_sim.cfg.sym_code = '[';
+ 	aprs_sim.cfg.sb = (aprs_smart_t)APRS_SMART_DEFAULTS;
+@@ -1322,6 +1323,19 @@ bool codeplug_delete_zone(uint16_t index)
+ 	return true;
+ }
+ 
++#if CONFIG_CHANNEL_EDIT
++bool ui_svc_delete_channel(uint16_t number, uint32_t serial)
++{
++	if (serial != codeplug_serial() || !codeplug_delete_channel(number))
++		return false;
++	sim_cp_serial++;
++	sim_rec.codeplug_writes++;
++	ui_event_t ev = { .kind = UI_EV_CHANNEL_DELETED };
++	ui_notify(&ev);
++	return true;
++}
++#endif
++
+ bool codeplug_set_channel(uint16_t number, const channel_t *ch) { return ui_svc_write_channel(number, ch, 0); }
+ // Only a channel the editor wrote (Copy here's rollback when its zone write fails)
+ bool codeplug_delete_channel(uint16_t number)
+@@ -4921,6 +4935,8 @@ static bool check(const char *kv, char *err, size_t len)
+ 	else if (strcmp(key, "pos_source") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_POS_SOURCE));
+ 	else if (strcmp(key, "aprs_power") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.power);
+ 	else if (strcmp(key, "aprs_path") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.path);
++	else if (strcmp(key, "aprs_compressed") == 0) snprintf(got, sizeof got, "%u", (unsigned)aprs_sim.cfg.compressed);
++	else if (strcmp(key, "aprs_udt") == 0) snprintf(got, sizeof got, "%u", (unsigned)aprs_sim.cfg.dmr_udt);
+ 	else if (strcmp(key, "aprs_ssid") == 0) snprintf(got, sizeof got, "%u", aprs_sim.cfg.ssid);
+ 	else if (strcmp(key, "pos_lat") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_POS_FIXED_LAT));
+ 	else if (strcmp(key, "pos_lon") == 0) snprintf(got, sizeof got, "%d", (int)ui_svc_setting_get(UI_SET_POS_FIXED_LON));
+diff --git a/tests/host/sim/ui_sim.h b/tests/host/sim/ui_sim.h
+index 9a88815..b2c830a 100644
+--- a/tests/host/sim/ui_sim.h
++++ b/tests/host/sim/ui_sim.h
+@@ -22,6 +22,19 @@
+ #define SIM_TOOLS_OFFER "6"
+ #endif
+ 
++// Reach the older rows from the bottom in any combination of APRS backends.
++#if CONFIG_APRS_DMR
++#define APRS_DMR_FORMAT_NAV " up"
++#else
++#define APRS_DMR_FORMAT_NAV ""
++#endif
++#if CONFIG_APRS_AFSK
++#define APRS_FORMAT_NAV " up" APRS_DMR_FORMAT_NAV
++#else
++#define APRS_FORMAT_NAV APRS_DMR_FORMAT_NAV
++#endif
++#define APRS_FORMAT_STEPS (CONFIG_APRS_AFSK + CONFIG_APRS_DMR)
++
+ // Display classes (information-architecture.md, wireframes) and key maps (7.1 - 7.5)
+ typedef struct {
+ 	const char *name;	// "160x120i5", "160x128", "240x320i10x5", "128x64", "240x320"
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index 571e339..879ddd0 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -1730,6 +1730,13 @@ static const flow_t flows[] = {
+ #endif
+ #if CONFIG_CHANNEL_LIST
+ 	{ "C go to it from the list", "ok 5 down", "ctx", "screen=home pos=4", 1, false },
++#if CONFIG_CHANNEL_EDIT
++	{ "C delete asks before writing", "ok 5 down ok", "ctx", "screen=channel-delete writes=0", 1, false },
++	{ "C delete defaults to cancel", "ok 5 down ok ctx", "ok", "screen=channel writes=0", 1, false },
++	{ "C delete Back keeps the channel", "ok 5 down ok ctx down", "back", "screen=channel writes=0", 1, false },
++	{ "C delete unavailable on an unsaved channel", "ok 5 up up up ok", "ctx", "screen=channel writes=0", 1, false },
++	{ "C delete after saving", "ok 5 up up up ok long:ok ctx down", "ok", "screen=channels writes=2 toast=Channel_deleted", 1, true },
++#endif
+ #endif
+ 	{ "12 into the VFO", "", "ok 4 up ok", "vfo=1 screen=home", 4, false },
+ 	{ "12 VFO keypad accepts 50 MHz", "extended-bands ok 4 up ok", "0 5 0 0 0 0 ok",
+@@ -2261,9 +2268,21 @@ static const flow_t flows[] = {
+ 	{ "G GPS clock page", "ok 6 2", "up", "shows=2026-11-23", 1, false },
+ 	{ "G GPS grid page", "ok 6 2", "4", "shows=FN42li", 1, false },
+ 	{ "G GPS pages wrap", "ok 6 2", "up down", "shows=Status", 2, false },
+-	{ "A KISS on USB", "ok 6 " SIM_TOOLS_APRS, "up up up ok", "aprs_kiss=1", 4, false },
++#if CONFIG_APRS_AFSK
++	{ "A beacon format toggles", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV, "ok",
++	  "aprs_compressed=0 shows=Uncompressed aprs_sent=0", 1, false },
++	{ "A beacon format restores Base-91", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " ok", "ok",
++	  "aprs_compressed=1 shows=Base-91 aprs_sent=0", 1, false },
++#endif
++#if CONFIG_APRS_DMR
++	{ "A DMR protocol toggles", "ok 6 " SIM_TOOLS_APRS " up", "ok",
++	  "aprs_udt=1 shows=ETSI_UDT aprs_sent=0", 1, false },
++	{ "A DMR protocol restores LRRP", "ok 6 " SIM_TOOLS_APRS " up ok", "ok",
++	  "aprs_udt=0 shows=Motorola_LRRP aprs_sent=0", 1, false },
++#endif
++	{ "A KISS on USB", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV, "up up up ok", "aprs_kiss=1", 4, false },
+ #if CONFIG_APRS_RX
+-	{ "A mute APRS audio", "ok 6 " SIM_TOOLS_APRS " up up up up", "ok",
++	{ "A mute APRS audio", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up up up", "ok",
+ 	  "focus=Mute_APRS_audio aprs_mute=1", 1, false },
+ #endif
+ 	// The beacon's symbol and comment: the rows above Mute APRS audio (receive builds) and KISS
+@@ -2272,25 +2291,25 @@ static const flow_t flows[] = {
+ #else
+ #define SIM_APRS_UP_COMMENT " up up up up"
+ #endif
+-	{ "A symbol shows Person", "ok 6 " SIM_TOOLS_APRS SIM_APRS_UP_COMMENT " up", "",
++	{ "A symbol shows Person", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV SIM_APRS_UP_COMMENT " up", "",
+ 	  "focus=Symbol shows=Person aprs_sym=/[", 0, false },
+-	{ "A symbol: the next one", "ok 6 " SIM_TOOLS_APRS SIM_APRS_UP_COMMENT " up", "ok ok", "shows=Pickup aprs_sym=/k", 2,
++	{ "A symbol: the next one", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV SIM_APRS_UP_COMMENT " up", "ok ok", "shows=Pickup aprs_sym=/k", 2,
+ 	  false },
+-	{ "A symbol: long OK steps back and wraps", "ok 6 " SIM_TOOLS_APRS SIM_APRS_UP_COMMENT " up", "long:ok",
++	{ "A symbol: long OK steps back and wraps", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV SIM_APRS_UP_COMMENT " up", "long:ok",
+ 	  "shows=Weather_station", 1, false },
+-	{ "A comment: none yet", "ok 6 " SIM_TOOLS_APRS SIM_APRS_UP_COMMENT, "", "focus=Comment shows=None", 0, false },
+-	{ "A comment typed on the radio", "ok 6 " SIM_TOOLS_APRS SIM_APRS_UP_COMMENT, "ok 4 4 wait:1100 4 4 4 ok",
++	{ "A comment: none yet", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV SIM_APRS_UP_COMMENT, "", "focus=Comment shows=None", 0, false },
++	{ "A comment typed on the radio", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV SIM_APRS_UP_COMMENT, "ok 4 4 wait:1100 4 4 4 ok",
+ 	  "screen=aprs focus=Comment shows=HI aprs_comment=HI", 7, false },
+ 	// SSID: the last row (set once); OK steps up and wraps, a long OK steps back
+-	{ "A SSID shows the default", "ok 6 " SIM_TOOLS_APRS, "up", "focus=SSID shows=7 aprs_ssid=7", 1, false },
+-	{ "A SSID: the next one", "ok 6 " SIM_TOOLS_APRS " up", "ok ok", "aprs_ssid=9 shows=9", 2, false },
+-	{ "A SSID: long OK steps back", "ok 6 " SIM_TOOLS_APRS " up", "long:ok", "aprs_ssid=6", 1, false },
+-	{ "A SSID wraps 15 to 0", "ok 6 " SIM_TOOLS_APRS " up ok ok ok ok ok ok ok ok", "ok", "aprs_ssid=0", 1, false },
+-	{ "A stations heard", "", "ok 6 " SIM_TOOLS_APRS " up up ok", "screen=aprs-heard count=2", 6, false },
+-	{ "A station message survives a newer packet", "ok 6 " SIM_TOOLS_APRS " up up ok ok aprs:reorder", "ok",
++	{ "A SSID shows the default", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV, "up", "focus=SSID shows=7 aprs_ssid=7", 1, false },
++	{ "A SSID: the next one", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up", "ok ok", "aprs_ssid=9 shows=9", 2, false },
++	{ "A SSID: long OK steps back", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up", "long:ok", "aprs_ssid=6", 1, false },
++	{ "A SSID wraps 15 to 0", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up ok ok ok ok ok ok ok ok", "ok", "aprs_ssid=0", 1, false },
++	{ "A stations heard", "", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok", "screen=aprs-heard count=2", 6 + APRS_FORMAT_STEPS, false },
++	{ "A station message survives a newer packet", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok aprs:reorder", "ok",
+ 	  "screen=compose shows=Q4WABC-15", 1, false },
+-	{ "A station opens its Message action", "ok 6 " SIM_TOOLS_APRS " up up ok", "ok", "screen=aprs-station shows=Message", 1, false },
+-	{ "A station Message fills its callsign", "ok 6 " SIM_TOOLS_APRS " up up ok ok", "ok", "screen=compose shows=Q4WABC-15", 1, false },
++	{ "A station opens its Message action", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok", "ok", "screen=aprs-station shows=Message", 1, false },
++	{ "A station Message fills its callsign", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok", "ok", "screen=compose shows=Q4WABC-15", 1, false },
+ 	{ "A new APRS message appears independently of DMR format", "", "ok 2", "shows=New_APRS_message", 2, false },
+ 	{ "A new APRS message opens its composer", "ok 2", "ok", "screen=compose shows=To_callsign", 1, false },
+ 	{ "A new APRS message needs our callsign", "aprs:nocall ok 2", "", "hides=New_APRS_message", 0, false },
+@@ -2655,6 +2674,9 @@ static const flow_t flows_k[] = {
+ #endif
+ #if CONFIG_DMR_NETWORKS
+ 	  " ok ok"	// Link and Timeslot, the last two values
++#endif
++#if CONFIG_APRS_RX
++	  " ok"
+ #endif
+ 	  , "ok", "set47=0", 1,
+ 	  false },
+@@ -3440,7 +3462,7 @@ static void heard_checks(void)
+ 	for (int g = 0; g < sim_geom_count; g++) {
+ 		for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+ 			sim_reset(&sim_geoms[g], SIM_MAP_K);
+-			snprintf(buf, sizeof buf, "%sok 6 " SIM_TOOLS_APRS " up up ok expect:screen=aprs-heard expect:shows=Q4WABC-15 "
++			snprintf(buf, sizeof buf, "%sok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok expect:screen=aprs-heard expect:shows=Q4WABC-15 "
+ 				 "expect:shows=QJ4XYZ expect:%s=14.5_km_NE", cases[i].setup,
+ 				 cases[i].range ? "shows" : "hides");
+ 			if (!sim_run(buf, err, sizeof err)) {
+@@ -3452,7 +3474,7 @@ static void heard_checks(void)
+ 	// Packets without a position since the last one: the row's age is the position's (10 min), not the last
+ 	// packet's (1 min), so it says how old the range is
+ 	sim_reset(&sim_geoms[0], SIM_MAP_K);
+-	if (!sim_run("wait:600000 ok 6 " SIM_TOOLS_APRS " up up ok expect:shows=14.5_km_NE expect:shows=10m expect:hides=1m", err,
++	if (!sim_run("wait:600000 ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok expect:shows=14.5_km_NE expect:shows=10m expect:hides=1m", err,
+ 		     sizeof err)) {
+ 		printf("FAIL stations heard position age [%s]: %s\n", sim_geoms[0].name, err);
+ 		fails++;
+@@ -3460,7 +3482,7 @@ static void heard_checks(void)
+ 	// BVA on the row's width: a display too narrow for the call, the range and the age gives up the range, never
+ 	// the call (96 px: under 20 cells, the call and the range alone are 20)
+ 	sim_reset(sim_geom_find("96x64m"), SIM_MAP_K);
+-	if (!sim_run("ok 6 " SIM_TOOLS_APRS " up up ok expect:screen=aprs-heard expect:shows=Q4WABC-15 expect:hides=km", err, sizeof err)) {
++	if (!sim_run("ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok expect:screen=aprs-heard expect:shows=Q4WABC-15 expect:hides=km", err, sizeof err)) {
+ 		printf("FAIL stations heard narrow [96x64m]: %s\n", err);
+ 		fails++;
+ 	}
+@@ -3470,33 +3492,33 @@ static void heard_checks(void)
+ static void station_checks(void)
+ {
+ 	static const struct { const char *name, *script; } cases[] = {
+-		{ "position", "wait:600000 ok 6 " SIM_TOOLS_APRS " up up ok ok expect:screen=aprs-station expect:count=10 "
++		{ "position", "wait:600000 ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:screen=aprs-station expect:count=10 "
+ 		  "down expect:shows=14.5_km_NE down expect:shows=1m down expect:shows=Direct "
+ 		  "down expect:shows=10m down expect:shows=19_km/h down expect:shows=40 "
+ 		  "down expect:shows=/> down expect:shows=On_the_road down expect:focus=Packets expect:shows=3 "
+ 		  "ok expect:screen=aprs-station" },
+-		{ "no local position", "aprs:nopos ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=8 down expect:shows=Heard" },
+-		{ "no speed", "aprs:nospeed ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=7 down down down down expect:shows=/>" },
+-		{ "no station position", "ok 6 " SIM_TOOLS_APRS " up up ok down ok expect:count=5 down down "
++		{ "no local position", "aprs:nopos ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=8 down expect:shows=Heard" },
++		{ "no speed", "aprs:nospeed ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=7 down down down down expect:shows=/>" },
++		{ "no station position", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok down ok expect:count=5 down down "
+ 		  "expect:shows=Via_digipeater down expect:shows=At_home down expect:shows=Packets" },
+-		{ "speed unknown", "aprs:speedunknown ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=8 "
++		{ "speed unknown", "aprs:speedunknown ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=8 "
+ 		  "down down down down expect:focus=Course expect:shows=40 expect:hides=Speed" },
+-		{ "course unknown", "aprs:courseunknown ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=8 "
++		{ "course unknown", "aprs:courseunknown ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=8 "
+ 		  "down down down down expect:focus=Speed expect:shows=19_km/h down expect:focus=Symbol" },
+-		{ "known zero motion", "aprs:zero ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=9 "
++		{ "known zero motion", "aprs:zero ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=9 "
+ 		  "down down down down expect:focus=Speed expect:shows=0_km/h down expect:focus=Course expect:shows=0" },
+-		{ "equal ages", "wait:600000 aprs:sameage ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=9 "
++		{ "equal ages", "wait:600000 aprs:sameage ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=9 "
+ 		  "down down expect:focus=Heard expect:shows=1m down expect:focus=Direct down expect:focus=Speed" },
+-		{ "position lost while open", "wait:600000 ok 6 " SIM_TOOLS_APRS " up up ok ok aprs:stationnopos down "
++		{ "position lost while open", "wait:600000 ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok aprs:stationnopos down "
+ 		  "expect:count=6 expect:shows=Q4WABC-15 expect:focus=Heard expect:hides=km "
+ 		  "down expect:focus=Direct down expect:focus=Symbol" },
+-		{ "empty text and symbol", "aprs:emptytext ok 6 " SIM_TOOLS_APRS " up up ok ok expect:count=7 "
++		{ "empty text and symbol", "aprs:emptytext ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok expect:count=7 "
+ 		  "up expect:focus=Packets up expect:focus=Course" },
+-		{ "retained text", "aprs:longtext ok 6 " SIM_TOOLS_APRS " up up ok ok up up "
++		{ "retained text", "aprs:longtext ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok up up "
+ 		  "expect:focus=12345678901234567890123" },
+-		{ "reordered detail", "ok 6 " SIM_TOOLS_APRS " up up ok ok aprs:reorder down expect:count=9 "
++		{ "reordered detail", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok aprs:reorder down expect:count=9 "
+ 		  "expect:shows=Q4WABC-15 expect:shows=14.5_km_NE up ok expect:screen=compose expect:shows=Q4WABC-15" },
+-		{ "evicted", "ok 6 " SIM_TOOLS_APRS " up up ok ok aprs:evict down expect:count=2 expect:shows=No_longer_in_list "
++		{ "evicted", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok aprs:evict down expect:count=2 expect:shows=No_longer_in_list "
+ 		  "up ok expect:screen=compose expect:shows=Q4WABC-15" },
+ 	};
+ 	char err[300];
+@@ -4488,6 +4510,15 @@ static void bubble_checks(void)
+ 					}
+ 					seen[index] = fill;
+ 				}
++#if !CONFIG_UI_BUBBLE_FONT
++				if (i == 2) {
++					const ui_list_t menu = {0};
++					if (ui_list_rows(&menu) != 4 || gfx_get_pixel(20, 105) != seen[index]) {
++						printf("FAIL compact Bubble menu cards [%s] style %u\n", sizes[g], style);
++						fails++;
++					}
++				}
++#endif
+ 			}
+ 			// The regular Home sample is a saved DMR channel. Check the VFO round trip and
+ 			// each channel state that used to drop the selected style independently.
+diff --git a/tests/host/uiSim.c b/tests/host/uiSim.c
+index 3324a36..5616c07 100644
+--- a/tests/host/uiSim.c
++++ b/tests/host/uiSim.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: MIT
+ // Copyright (c) 2026 The RadioFoundry Authors
++// Copyright (c) 2026 lyra XE1POC (changes)
+ // Copyright (c) 2026 Henri Lavikainen OH6HL (changes)
+ // The UI host simulator's command line (docs/spec/ui.md 7):
+ //
+@@ -105,6 +106,12 @@ static const struct { const char *name, *script; } gallery[] = {
+ #endif
+ 	{ "caller_actions", "call:9991234,91,g wait:11000 ctx" },
+ 	{ "compose", "call:9991234,91,g wait:11000 ctx 3" },
++#if CONFIG_APRS_AFSK
++	{ "aprs_beacon_format", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " ok" },
++#endif
++#if CONFIG_APRS_DMR
++	{ "aprs_dmr_protocol", "ok 6 " SIM_TOOLS_APRS " up" },
++#endif
+ 	{ "aprs_station", "wait:600000 aprs:heard ok" },
+ 	{ "aprs_station_text", "aprs:heard ok up up" },
+ 	{ "aprs_station_evicted", "aprs:heard ok aprs:evict down" },
+@@ -118,6 +125,9 @@ static const struct { const char *name, *script; } gallery[] = {
+ 	{ "zones", "ok 4" },
+ 	{ "channels", "ok 5" },
+ 	{ "channel", "ok 5 ok" },
++#if CONFIG_CHANNEL_EDIT
++	{ "channel_delete", "ok 5 ok ctx" },
++#endif
+ 	{ "channel_power", "ok 5 ok down down down down down ok enc+ enc+" },
+ 	{ "channel_changed", "ok 5 ok down down down down down ok enc+ enc+ ok down down down ok" },
+ 	{ "channel_rx_entry", "ok 5 ok down down down ok 4 4 6 0" },
+@@ -317,10 +327,10 @@ static const struct { const char *name, *script; } worst_screens[] = {
+ 	{ "w_aprs_nocall", "aprs:nocall ok 6 " SIM_TOOLS_APRS },
+ 	{ "w_fixed_position", "ok 7 5 down down ok 1 3 3 7 4 9 0 ok 2 8 4 3 8 8 0 down ok wait:3000" },
+ 	{ "w_fixed_position_edit", "ok 7 5 down down ok 1 3 3 7" },
+-	{ "w_aprs_heard", "ok 6 " SIM_TOOLS_APRS " up ok" },
+-	{ "w_aprs_station", "wait:600000 ok 6 " SIM_TOOLS_APRS " up ok ok" },
+-	{ "w_aprs_station_text", "ok 6 " SIM_TOOLS_APRS " up ok ok up up" },
+-	{ "w_aprs_station_evicted", "ok 6 " SIM_TOOLS_APRS " up ok ok aprs:evict down" },
++	{ "w_aprs_heard", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok" },
++	{ "w_aprs_station", "wait:600000 ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok" },
++	{ "w_aprs_station_text", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok up up" },
++	{ "w_aprs_station_evicted", "ok 6 " SIM_TOOLS_APRS APRS_FORMAT_NAV " up up ok ok aprs:evict down" },
+ 	{ "w_battery", "battery:5 ok 6 " SIM_TOOLS_BATTERY },
+ 	{ "w_my_radio", "ok 7 0 ok" },
+ 	{ "w_codeplug", "ok 7 up ok down ok" },

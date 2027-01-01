@@ -39,7 +39,7 @@ class SignalToolsDefaultsTest(unittest.TestCase):
             "dual-meter-fm-afc.patch", "nxdn-voice-led.patch", "home-rx-talk.patch",
             "auto-receive-jobs.patch", "satellite-dual-warning.patch",
             "dtmf-rollover.patch", "caller-startup.patch", "zone-bulk.patch",
-            "zone-bulk-lang.patch",
+            "zone-bulk-lang.patch", "dec31-compatible-series.patch",
         )
         for args, tree, board, suffix, tetra, standard in profiles:
             with self.subTest(args=args), patch("sys.argv", ["build_current.py", *args]), \
