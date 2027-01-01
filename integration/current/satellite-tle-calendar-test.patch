@@ -1,0 +1,83 @@
+diff --git a/tests/host/satelliteTleTest.py b/tests/host/satelliteTleTest.py
+index 733e38f..9fda5c4 100644
+--- a/tests/host/satelliteTleTest.py
++++ b/tests/host/satelliteTleTest.py
+@@ -35,10 +35,10 @@ def _checksum(line):
+     return line + str(value % 10)
+ 
+ 
+-def make_record(catalog_id, name=None, day=None):
+-    now = dt.datetime.now(dt.timezone.utc)
+-    day = now.timetuple().tm_yday if day is None else day
+-    epoch = f"{now.year % 100:02d}{day:03d}.00000000"
++def make_record(catalog_id, name=None, epoch_date=None):
++    epoch_date = dt.datetime.now(dt.timezone.utc).date() if epoch_date is None else epoch_date
++    day = epoch_date.timetuple().tm_yday
++    epoch = f"{epoch_date.year % 100:02d}{day:03d}.00000000"
+     line1 = f"1 {catalog_id:05d}U 98067A   {epoch}  .00000000  00000-0  00000-0 0 0999"
+     line2 = f"2 {catalog_id:05d}  51.6400 120.0000 0005000  10.0000  20.0000 15.5000000012345"
+     if len(line1) != 68 or len(line2) != 68:
+@@ -199,38 +199,53 @@ class UnsupportedRadio:
+ 
+ 
+ def test_tle_validation():
+-    record = make_record(25544)
+-    result = tle.validate_record(record)
++    # A fixed UTC reference keeps the age assertions reproducible across calendar years.
++    now = dt.datetime(2027, 1, 1, tzinfo=dt.timezone.utc)
++    record = make_record(25544, epoch_date=now.date())
++    result = tle.validate_record(record, now=now)
+     check(result["catalog_id"] == 25544 and not result["stale"], "valid TLE and epoch")
+     bad = dict(record, line2=record["line2"][:-1] + str((int(record["line2"][-1]) + 1) % 10))
+     try:
+-        tle.validate_record(bad)
++        tle.validate_record(bad, now=now)
+         check(False, "bad checksum rejected")
+     except tle.SatelliteTleError:
+         check(True, "bad checksum rejected")
+     mismatch = dict(record, catalog_id=25545)
+     try:
+-        tle.validate_record(mismatch)
++        tle.validate_record(mismatch, now=now)
+         check(False, "mismatched catalog ID rejected")
+     except tle.SatelliteTleError:
+         check(True, "mismatched catalog ID rejected")
+     duplicate = [record, dict(record)]
+     try:
+-        tle.validate_records(duplicate)
++        tle.validate_records(duplicate, now=now)
+         check(False, "duplicate record rejected")
+     except tle.SatelliteTleError:
+         check(True, "duplicate record rejected")
+     malformed = dict(record, line1=record["line1"][:20] + "999" + record["line1"][23:])
+     try:
+-        tle.validate_record(malformed)
++        tle.validate_record(malformed, now=now)
+         check(False, "malformed epoch rejected")
+     except tle.SatelliteTleError:
+         check(True, "malformed epoch rejected")
+-    stale_record = make_record(12345, day=1)
+-    stale = tle.validate_record(stale_record)
+-    check(stale["stale"], "old TLE is reported stale")
++    # Exercise both sides of New Year's midnight and the documented 30-day cutoff.
++    for days, expected_stale in ((1, False), (30, False), (31, True)):
++        epoch_date = now.date() - dt.timedelta(days=days)
++        item = tle.validate_record(make_record(12345, epoch_date=epoch_date), now=now)
++        check(item["age_days"] == days and item["stale"] == expected_stale,
++              f"year rollover: {days}-day-old TLE has correct age and staleness")
++    leap_now = dt.datetime(2024, 3, 1, tzinfo=dt.timezone.utc)
++    leap = tle.validate_record(make_record(12345, epoch_date=dt.date(2024, 2, 29)), now=leap_now)
++    check(leap["age_days"] == 1 and not leap["stale"], "leap day age is correct")
++    future = make_record(12345, epoch_date=now.date() + dt.timedelta(days=1))
++    check(tle.validate_record(future, now=now)["age_days"] == -1, "one-day future tolerance")
++    try:
++        tle.validate_record(make_record(12345, epoch_date=now.date() + dt.timedelta(days=2)), now=now)
++        check(False, "more than one day in the future rejected")
++    except tle.SatelliteTleError:
++        check(True, "more than one day in the future rejected")
+     try:
+-        tle.validate_record(record, max_age_days=0)
++        tle.validate_record(record, now=now, max_age_days=0)
+         check(False, "invalid age limit rejected")
+     except tle.SatelliteTleError:
+         check(True, "invalid age limit rejected")

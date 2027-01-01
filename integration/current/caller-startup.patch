@@ -1,0 +1,127 @@
+--- a/core/ui/ui_screens.c
++++ b/core/ui/ui_screens.c
+@@ -3245,7 +3245,7 @@
+ #endif
+ 
+ 	// Tall panels show the receive frequency above the caller, as in the reference design.
+-	if (w >= 200 && gfx_height() >= 300) {
++	if (!s->large_text && w >= 200 && gfx_height() >= 300) {
+ 		sb_init(&b, buf, sizeof buf);
+ 		sb_freq(&b, v->ch.rx_hz);
+ 		sb_str(&b, " MHz");
+@@ -3262,19 +3262,19 @@
+ 	color_t caller_color = d->call.emergency ? ui_col.warn : (d->state == RDMR_RX ? ui_col.fg : ui_col.dim);
+ 	const font_t *big = gfx_text_width(L->large, caller) <= w - (lock ? voice_lock_width(L->large) : 0)
+ 		? L->large : L->medium;
+-	if (gfx_text_width(big, caller) <= w - (lock ? voice_lock_width(big) : 0)) {
++	if ((!s->large_text || big == L->large) && gfx_text_width(big, caller) <= w - (lock ? voice_lock_width(big) : 0)) {
+ 		y = call_line_marked(big, y, caller, caller_color, lock);
+ 	} else {
+ 		// Reserve the ID/slot, destination or warning and RSSI. Optional alias uses the remaining rows.
+ 		int room = L->hint_y - y - 3 * L->small->h;
+ 		if (d->call.gps_valid && room >= 2 * L->small->h)
+ 			room -= L->small->h;
+-		const font_t *choices[] = { L->medium, L->small, L->tiny };
++		const font_t *choices[] = { L->large, L->medium, L->small, L->tiny };
+ 		const font_t *f = L->tiny;
+ 		int rows = 1;
+ 		char line[64];
+ 		// Choose the largest font that can show the complete record in the available space.
+-		for (unsigned k = 0; k < sizeof choices / sizeof choices[0]; k++) {
++		for (unsigned k = s->large_text ? 0 : 1; k < sizeof choices / sizeof choices[0]; k++) {
+ 			const font_t *candidate = choices[k];
+ 			int n = room / candidate->h;
+ 			if (n < 1)
+--- a/core/codeplug/codeplug_kv.h
++++ b/core/codeplug/codeplug_kv.h
+@@ -40,6 +40,7 @@
+ #define CODEPLUG_KEY_TARGET	0x1000u		// call targets the contact record can't hold (0x1000-0x17FF)
+ #define CODEPLUG_KEY_TLIST	0x1800u		// receive lists of call targets (0x1800-0x18FF)
+ #define CODEPLUG_KEY_TRAFFIC	0x1900u		// traffic keys, each a system's (0x1900-0x1CFF)
++#define CODEPLUG_KEY_SIG_STARTUP 0x000Cu	// speaker-only startup sequence, SIG_REC_LEN
+ #define CODEPLUG_KEY_SCAN_ZONES 0x000Au	// multi-zone scan mode and bitmap of physical zone slots
+ #define CODEPLUG_KEY_DSTAR_SUFFIX 0x000Bu	// up to four printable MYCALL suffix bytes
+ #define CODEPLUG_KEY_ZONE_PRIORITY 0x1E00u	// little-endian channel number, keyed by physical zone slot
+--- a/core/ui/ui.c
++++ b/core/ui/ui.c
+@@ -19,6 +19,7 @@
+ #include "ui_svc.h"
+ #include "input/input.h"
+ #include "radio/radio.h"
++#include "radio/beep.h"
+ #include "config.h"
+ 
+ #ifndef RFOUNDRY_RELEASE
+@@ -133,6 +134,9 @@
+ 	ui_app_init();
+ 	set_backlight(ui_app_brightness());
+ 	vTaskDelay(pdMS_TO_TICKS(SPLASH_MS));
++#if CONFIG_SIG_TONES
++	radio_req_beep(BEEP_CUSTOM);
++#endif
+ 	while (input_next(&ev, 0))
+ 		;	// keys pressed during the splash are dropped
+ 	radio_get_view(&view);
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -12827,6 +12827,23 @@
+ 		break;
+ #endif
+ 	case RREQ_BEEP:
++#if CONFIG_SIG_TONES
++		// Only the UI posts this after the splash. Never route it to a TX encoder.
++		if (req->arg == BEEP_CUSTOM) {
++			if (sm->view.state == RS_IDLE && !sm->view.ch.no_beep && !sm->host_audio) {
++				uint8_t data[SIG_REC_LEN];
++				sig_rec_t rec;
++				int len = codeplug_kv_get(CODEPLUG_KEY_SIG_STARTUP, data, sizeof data);
++				if (len == SIG_REC_LEN && sig_rec_decode(data, len, SIG_EV_IDLE, &rec) &&
++				    rec.dmr == SIG_OUT_LOCAL && rec.fm == SIG_OUT_LOCAL && rec.ms10[0]) {
++					beep_seg_t steps[SIG_STEPS];
++					uint8_t n = sig_chain(rec.hz, rec.ms10, SIG_EV_IDLE, steps);
++					beep_play_custom(steps, n, beep_level_now(sm), beep_shared_now());
++				}
++			}
++			break;
++		}
++#endif
+ 		if (req->arg == BEEP_KEY && !sm->set.key_beep) {
+ 			break;
+ 		}
+--- a/tests/host/radioFeaturesTest.c
++++ b/tests/host/radioFeaturesTest.c
+@@ -394,9 +394,13 @@
+ // The settings area holds only the Settings > Sound tone keys here: one-byte bools, -1 absent (kv_tone_set)
+ static int16_t kv_tone[CODEPLUG_KEY_TX_DENY_TONE - CODEPLUG_KEY_CALL_END_TONE + 1] = { -1, -1, -1, -1 };
+ static uint8_t kv_serial;
+-static sig_rec_t kv_sig[SIG_EV_COUNT];
++static sig_rec_t kv_sig[SIG_EV_COUNT], startup;
+ int codeplug_kv_get(uint16_t key, void *buf, uint16_t max)
+ {
++	if (key == CODEPLUG_KEY_SIG_STARTUP && startup.ms10[0] && max >= SIG_REC_LEN) {
++		sig_rec_encode(&startup, buf);
++		return SIG_REC_LEN;
++	}
+ 	if (key >= CODEPLUG_KEY_SIG_BEGIN && key <= CODEPLUG_KEY_SIG_IDLE) {
+ 		const sig_rec_t *record = &kv_sig[key - CODEPLUG_KEY_SIG_BEGIN];
+ 		uint8_t value[SIG_REC_LEN];
+@@ -3497,6 +3501,19 @@
+ 	settings(set_tot);
+ 	req(RREQ_ZONE_POS, 0);
+ 	CHECK(sm.view.tot_s == 60);
++	// An absent startup record stays silent. A local chain plays once per request.
++#if CONFIG_SIG_TONES
++	beep_get_stats(&b0);
++	req(RREQ_BEEP, BEEP_CUSTOM);
++	beep_get_stats(&b1);
++	CHECK(b1.played == b0.played);
++	startup = (sig_rec_t){ .dmr = SIG_OUT_LOCAL, .fm = SIG_OUT_LOCAL, .hz = { 800 }, .ms10 = { 5 } };
++	req(RREQ_BEEP, BEEP_CUSTOM);
++	beep_get_stats(&b1);
++	CHECK(b1.played == b0.played + 1);
++	memset(&startup, 0, sizeof startup);
++	run(500);
++#endif
+ 	// Key beeps only when enabled
+ 	beep_get_stats(&b0);
+ 	req(RREQ_BEEP, BEEP_KEY);
