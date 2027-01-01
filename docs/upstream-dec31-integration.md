@@ -33,3 +33,12 @@ APRS, key assignment, codeplug edit, Link configuration, Bubble/Classic
 UI, themes, frequency entry, TX denial and UI flows. The actual C-SKY image
 requires GitHub CI, including flash/RAM validation; no physical radio has
 been tested. Keep the PR draft and do not merge or publish an unverified build.
+
+## Build 18 follow-up
+
+The firmware compiled, but the TLE client host test assumed January 1 of the
+current year was stale. On January 1 UTC, the generated epoch was fresh.
+The calendar test overlay uses an explicit UTC reference with 1-, 30- and
+31-day-old epochs, a leap-day case and future-epoch boundary cases.
+All 58 TLE checks pass on January 1 UTC. Production TLE validation and radio
+firmware behavior are unchanged. Re-run the full CI before packaging.

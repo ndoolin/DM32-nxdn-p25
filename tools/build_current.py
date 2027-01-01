@@ -294,6 +294,8 @@ def prepare(tree, dstar=False, data_rx=False):
 	run('python3', ROOT / 'tools/adapt_portrait_ui.py', tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'issue-fixes-nov29.patch', cwd=tree)
 	run('git', 'apply', '--binary', '-C2', PATCH_DIR / 'satellite-tracking.patch', cwd=tree)
+	# Keep the host TLE age test independent of the runner's calendar date.
+	run('git', 'apply', '--binary', PATCH_DIR / 'satellite-tle-calendar-test.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'monitor-dmr-control.patch', cwd=tree)
 	# P25/NXDN: contact names for the called group; a late-entered trunked call keeps its grant's group; an NXDN
 	# channel with no contact calls all (#155, #156)
